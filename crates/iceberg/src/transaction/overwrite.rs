@@ -41,6 +41,7 @@ pub struct OverwriteAction {
     added_data_files: Vec<DataFile>,
     added_paths: HashSet<String>,
     deleted_data_files: Vec<DataFile>,
+    required_snapshot: Option<Option<i64>>,
 }
 
 impl OverwriteAction {
@@ -52,6 +53,7 @@ impl OverwriteAction {
             added_data_files: vec![],
             added_paths: HashSet::new(),
             deleted_data_files: vec![],
+            required_snapshot: None,
         }
     }
 
@@ -82,6 +84,20 @@ impl OverwriteAction {
     /// paths that are not live in the current snapshot.
     pub fn delete_data_files(mut self, data_files: impl IntoIterator<Item = DataFile>) -> Self {
         self.deleted_data_files.extend(data_files);
+        self
+    }
+
+    /// Require `snapshot_id` to still be the table's current snapshot, `None` for no snapshot.
+    ///
+    /// Use it when the added files were computed from that snapshot, so that no concurrent
+    /// commit can invalidate them.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails with [`crate::ErrorKind::PreconditionFailed`], without retrying, if
+    /// another snapshot is current.
+    pub fn require_snapshot(mut self, snapshot_id: Option<i64>) -> Self {
+        self.required_snapshot = Some(snapshot_id);
         self
     }
 
@@ -123,6 +139,19 @@ impl OverwriteAction {
         }
         Ok(())
     }
+
+    fn validate_snapshot(&self, table: &Table) -> Result<()> {
+        let current = table.metadata().current_snapshot_id();
+        match self.required_snapshot {
+            Some(required) if required != current => Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                "The table changed after the snapshot this overwrite was computed from",
+            )
+            .with_context("required snapshot", format!("{required:?}"))
+            .with_context("current snapshot", format!("{current:?}"))),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[async_trait]
@@ -157,6 +186,7 @@ impl TransactionAction for OverwriteAction {
         table: &Table,
     ) -> Result<ActionCommit> {
         self.validate()?;
+        self.validate_snapshot(table)?;
         if self.check_duplicate {
             validate_files_not_live(table, &self.added_data_files).await?;
         }
@@ -373,5 +403,48 @@ mod tests {
         let preserved =
             delete_manifest(&table.manifest_list_reader(snapshot).load().await.unwrap());
         assert_eq!(preserved, original);
+    }
+    #[tokio::test]
+    async fn test_overwrite_requires_the_given_snapshot() {
+        let catalog = new_memory_catalog().await;
+        let empty = make_v3_minimal_table_in_catalog(&catalog).await;
+        let overwrite = |base: &Table, path: &str| {
+            let tx = Transaction::new(base);
+            tx.overwrite()
+                .add_data_files([data_file(base, path, 1)])
+                .require_snapshot(base.metadata().current_snapshot_id())
+                .apply(tx)
+                .unwrap()
+        };
+
+        let table = overwrite(&empty, "test/a.parquet")
+            .commit(&catalog)
+            .await
+            .unwrap();
+        // The transactions below start from outdated tables, so each commit reloads first.
+        let stale = [
+            overwrite(&empty, "test/b.parquet"),
+            overwrite(&table, "test/c.parquet"),
+        ];
+        let table = append(&catalog, &table, vec![data_file(
+            &table,
+            "test/concurrent.parquet",
+            1,
+        )])
+        .await;
+        for tx in stale {
+            let err = tx.commit(&catalog).await.err().unwrap();
+            assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+            assert!(!err.retryable());
+        }
+        let current = catalog.load_table(table.identifier()).await.unwrap();
+        assert_eq!(
+            current.metadata().current_snapshot_id(),
+            table.metadata().current_snapshot_id()
+        );
+        overwrite(&table, "test/d.parquet")
+            .commit(&catalog)
+            .await
+            .unwrap();
     }
 }
