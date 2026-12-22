@@ -359,7 +359,11 @@ impl World {
             return;
         };
         let result = if racing {
-            let catalog = self.t.racing_catalog(move |_| run_other);
+            let catalog = if rng.random() {
+                self.t.racing_catalog(move |_| run_other)
+            } else {
+                self.t.racing_rest_catalog(move |_| run_other)
+            };
             tx.commit(&catalog).await
         } else {
             run_other.await;

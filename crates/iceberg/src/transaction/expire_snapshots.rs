@@ -345,8 +345,6 @@ impl StatelessAction for ExpireSnapshotsAction {
         }
         updates.extend(stats_updates);
 
-        // Every ref takes part in the selection. A ref created since then cannot be asserted, but
-        // applying `RemoveSnapshots` fails if it points to a removed snapshot.
         let mut requirements = vec![
             TableRequirement::UuidMatch {
                 uuid: metadata.uuid(),
@@ -368,7 +366,9 @@ impl StatelessAction for ExpireSnapshotsAction {
                 snapshot_id: Some(reference.snapshot_id),
             }
         }));
-        Ok(ActionCommit::new(updates, requirements))
+        // Ref retention and table properties take part in the selection, and no requirement
+        // covers them.
+        Ok(ActionCommit::new(updates, requirements).requiring_base_metadata())
     }
 }
 

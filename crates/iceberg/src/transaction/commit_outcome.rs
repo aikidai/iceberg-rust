@@ -26,7 +26,8 @@ use crate::table::Table;
 use crate::transaction::Transaction;
 use crate::{Catalog, CommitErrorKind, Error, ErrorKind, TableUpdate};
 
-const NOT_IN_HISTORY: &str = "the table's history does not show it";
+const NOT_IN_HISTORY: &str = "the table's history does not rule it out";
+pub(super) const REPLACED: &str = "the table was replaced";
 
 /// One attempt to commit `updates` to `base`.
 pub(super) struct Attempt {
@@ -37,10 +38,11 @@ pub(super) struct Attempt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
     Applied,
-    /// The table does not show the commit, but would still accept it.
+    /// The commit was not applied so far, but the table would still accept it.
     Pending,
-    /// The table changed in a way that rules the commit out.
+    /// The commit was not applied, and the table changed in a way that rules it out.
     Superseded,
+    /// The commit may have been applied, also if it was undone since.
     Unknown,
 }
 
@@ -58,7 +60,7 @@ impl Attempt {
         if !matches!(kind, ErrorKind::Commit(_)) && !error.retryable() {
             return (Err(error), None);
         }
-        let unknown = |error: Error, reason: String| {
+        let unknown = |error: Error, reason: &str| {
             if kind == state_unknown {
                 return error;
             }
@@ -68,14 +70,15 @@ impl Attempt {
             Ok(current) => current,
             Err(reload) => {
                 let reason = format!("the table could not be reloaded: {reload}");
-                return (Err(unknown(error, reason)), None);
+                return (Err(unknown(error, &reason)), None);
             }
         };
         if current.metadata().uuid() != self.base.metadata().uuid() {
-            let reason = "the table was replaced".to_string();
-            return (Err(unknown(error, reason)), None);
+            return (Err(unknown(error, REPLACED)), None);
         }
-        match self.outcome(&current) {
+        // Without a unique sequence number, the commit could still be applied later.
+        let is_final = self.added_snapshots().next().is_some_and(has_unique_number);
+        match self.outcome(&current).await {
             Outcome::Applied => (self.committed_table(current).await, None),
             Outcome::Pending => (Err(error), Some(self)),
             Outcome::Superseded if kind == state_unknown => {
@@ -84,24 +87,29 @@ impl Attempt {
                     "Another commit was applied instead",
                 );
                 let conflict = conflict.with_retryable(true).with_source(error);
-                (Err(conflict), None)
+                (Err(conflict), (!is_final).then_some(self))
             }
-            Outcome::Superseded => (Err(error), None),
-            Outcome::Unknown => (Err(unknown(error, NOT_IN_HISTORY.to_string())), None),
+            Outcome::Superseded => (Err(error), (!is_final).then_some(self)),
+            Outcome::Unknown => (Err(unknown(error, NOT_IN_HISTORY)), None),
         }
     }
 
     /// Returns the committed table if `current` shows that the attempt was applied after its
     /// failure was reported.
     pub(super) async fn find_in(&self, current: &Table) -> Result<Option<Table>> {
-        match self.outcome(current) {
+        match self.outcome(current).await {
             Outcome::Applied => self.committed_table(current.clone()).await.map(Some),
             Outcome::Pending | Outcome::Superseded => Ok(None),
-            Outcome::Unknown => Err(self.unknown(NOT_IN_HISTORY.to_string())),
+            Outcome::Unknown => Err(self.unknown(NOT_IN_HISTORY)),
         }
     }
 
-    fn unknown(&self, reason: String) -> Error {
+    pub(super) fn unknown_after_reload(&self, error: Error) -> Error {
+        self.unknown("the table could not be reloaded")
+            .with_source(error)
+    }
+
+    pub(super) fn unknown(&self, reason: &str) -> Error {
         Error::new(
             ErrorKind::Commit(CommitErrorKind::StateUnknown),
             format!("The commit failed, but may have been applied: {reason}"),
@@ -116,24 +124,64 @@ impl Attempt {
         })
     }
 
-    fn outcome(&self, current: &Table) -> Outcome {
-        let base = &self.base;
-        if base.metadata_location().is_some()
-            && base.metadata_location() == current.metadata_location()
-        {
+    async fn outcome(&self, current: &Table) -> Outcome {
+        let base = self.base.metadata_location();
+        if base.is_some() && base == current.metadata_location() {
             return Outcome::Pending;
         }
-        if let Some(first) = self.added_snapshots().next() {
-            return snapshot_outcome(base.metadata(), current.metadata(), first);
+        let metadata = current.metadata();
+        let Some(added) = self.added_snapshots().next() else {
+            let is_in_effect = |state: &TableMetadata| is_in_effect(state, &self.updates);
+            if is_in_effect(metadata) {
+                return Outcome::Applied;
+            }
+            return match self.any_state_since_base(current, is_in_effect).await {
+                Some(true) => Outcome::Applied,
+                Some(false) => Outcome::Superseded,
+                None => Outcome::Unknown,
+            };
+        };
+
+        let has_ours = |state: &TableMetadata| state.snapshot_by_id(added.snapshot_id()).is_some();
+        if has_ours(metadata) {
+            return Outcome::Applied;
         }
-        // Without a snapshot, only the resulting state shows. If it is not there, applying the
-        // updates again is right whether or not they were applied and then changed by someone
-        // else.
-        if is_in_effect(current, &self.updates) {
-            Outcome::Applied
+        let ours = added.sequence_number();
+        if metadata.last_sequence_number() < ours {
+            return Outcome::Pending;
+        }
+        let mut snapshots = metadata.snapshots();
+        if has_unique_number(added) && snapshots.any(|other| other.sequence_number() == ours) {
+            return Outcome::Superseded;
+        }
+        if self.any_state_since_base(current, has_ours).await != Some(false) {
+            return Outcome::Unknown;
+        }
+        let base_id = self.base.metadata().current_snapshot_id();
+        if ours == 0 && metadata.current_snapshot_id() == base_id {
+            Outcome::Pending
         } else {
             Outcome::Superseded
         }
+    }
+
+    /// Whether `test` holds for any earlier metadata of `current` that is newer than the base.
+    /// `None` if one of them cannot be read or the metadata log does not reach back to the base.
+    async fn any_state_since_base(
+        &self,
+        current: &Table,
+        test: impl Fn(&TableMetadata) -> bool,
+    ) -> Option<bool> {
+        let base = self.base.metadata_location()?;
+        let log = current.metadata().metadata_log();
+        let index = log.iter().rposition(|entry| entry.metadata_file == base)?;
+        for entry in &log[index + 1..] {
+            let state = TableMetadata::read_from(current.file_io(), &entry.metadata_file).await;
+            if test(&state.ok()?) {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     /// The table as of this commit if it added a snapshot, so that callers cannot take the
@@ -171,45 +219,17 @@ impl Attempt {
     }
 }
 
-fn snapshot_outcome(base: &TableMetadata, current: &TableMetadata, added: &Snapshot) -> Outcome {
-    if current.snapshot_by_id(added.snapshot_id()).is_some() {
-        return Outcome::Applied;
-    }
-    if current.current_snapshot_id() == base.current_snapshot_id()
-        || current.last_sequence_number() < added.sequence_number()
-    {
-        return Outcome::Pending;
-    }
-    // Only one commit can have taken the sequence number or, in format version 1, be the next
-    // one on the main branch.
-    let lost_to_another = if added.sequence_number() > 0 {
-        current
-            .snapshots()
-            .any(|other| other.sequence_number() == added.sequence_number())
-    } else {
-        std::iter::successors(current.current_snapshot(), |snapshot| {
-            snapshot
-                .parent_snapshot_id()
-                .and_then(|id| current.snapshot_by_id(id))
-        })
-        .any(|other| {
-            other.parent_snapshot_id() == added.parent_snapshot_id()
-                && base.snapshot_by_id(other.snapshot_id()).is_none()
-        })
-    };
-    if lost_to_another {
-        Outcome::Superseded
-    } else {
-        Outcome::Unknown
-    }
+/// Whether no other snapshot of the table can have the same sequence number. Format version 1 has
+/// none, and tables accept a snapshot without a parent under a number that is already used.
+fn has_unique_number(snapshot: &Snapshot) -> bool {
+    snapshot.sequence_number() > 0 && snapshot.parent_snapshot_id().is_some()
 }
 
-fn is_in_effect(current: &Table, updates: &[TableUpdate]) -> bool {
-    let Ok(updated) = Transaction::update_table_metadata(current.clone(), updates) else {
+fn is_in_effect(metadata: &TableMetadata, updates: &[TableUpdate]) -> bool {
+    let Ok(mut updated) = Transaction::updated_metadata(metadata, updates) else {
         return false;
     };
-    let mut updated = updated.metadata().clone();
-    updated.last_updated_ms = current.metadata().last_updated_ms;
-    updated.metadata_log = current.metadata().metadata_log.clone();
-    &updated == current.metadata()
+    updated.last_updated_ms = metadata.last_updated_ms;
+    updated.metadata_log = metadata.metadata_log.clone();
+    &updated == metadata
 }

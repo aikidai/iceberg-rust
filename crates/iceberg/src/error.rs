@@ -186,6 +186,7 @@ pub struct Error {
     backtrace: Backtrace,
 
     retryable: bool,
+    before_commit_request: bool,
 }
 
 impl Display for Error {
@@ -279,7 +280,18 @@ impl Error {
             backtrace: Backtrace::capture(),
 
             retryable: false,
+            before_commit_request: false,
         }
+    }
+
+    /// Marks an error as raised before the catalog was asked to commit.
+    pub(crate) fn raised_before_commit_request(mut self) -> Self {
+        self.before_commit_request = true;
+        self
+    }
+
+    pub(crate) fn is_before_commit_request(&self) -> bool {
+        self.before_commit_request
     }
 
     /// Set retryable of the error.

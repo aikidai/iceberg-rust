@@ -292,6 +292,27 @@ impl LocalTable {
         F: FnOnce(LocalTable) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        self.racing_catalog_with(change, |commit| commit)
+    }
+
+    /// Like `racing_catalog`, but checks no more than a REST server does.
+    pub(crate) fn racing_rest_catalog<F, Fut>(&self, change: F) -> MockCatalog
+    where
+        F: FnOnce(LocalTable) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.racing_catalog_with(change, TableCommit::without_optional_base_metadata)
+    }
+
+    fn racing_catalog_with<F, Fut>(
+        &self,
+        change: F,
+        received: fn(TableCommit) -> TableCommit,
+    ) -> MockCatalog
+    where
+        F: FnOnce(LocalTable) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         let mut catalog = MockCatalog::new();
         let inner = self.catalog.clone();
         catalog.expect_load_table().returning_st(move |ident| {
@@ -307,7 +328,7 @@ impl LocalTable {
                     t.reload().await;
                     change(t.clone()).await;
                 }
-                t.catalog.update_table(commit).await
+                t.catalog.update_table(received(commit)).await
             })
         });
         catalog

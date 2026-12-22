@@ -100,12 +100,11 @@ struct CheckedExpiry {
 #[async_trait]
 impl StatelessAction for CheckedExpiry {
     async fn commit(&self, table: &Table) -> Result<ActionCommit> {
-        let mut commit = StatelessAction::commit(&self.action, table).await?;
-        let updates = commit.take_updates();
-        let expected = Transaction::update_table_metadata(table.clone(), &updates)?;
+        let commit = StatelessAction::commit(&self.action, table).await?;
+        let expected = Transaction::update_table_metadata(table.clone(), commit.updates())?;
         unreferenced_files(table, &expected).await?;
         *self.base.lock().map_err(lock_error)? = Some(table.clone());
-        Ok(ActionCommit::new(updates, commit.take_requirements()))
+        Ok(commit)
     }
 }
 

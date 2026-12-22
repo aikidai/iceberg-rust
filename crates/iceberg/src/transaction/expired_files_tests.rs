@@ -371,3 +371,68 @@ async fn test_files_of_commits_during_the_expiry_are_listed() {
     assert_eq!(data.count(), 2);
     assert_eq!(t.ids().await, vec![2]);
 }
+
+/// Changes that leave every ref on its snapshot.
+#[tokio::test]
+async fn test_expiry_is_planned_again_if_its_settings_changed() {
+    #[derive(Clone, Copy, Debug)]
+    enum Setting {
+        TagRetention,
+        BranchRetention,
+        GarbageCollection,
+    }
+    for setting in [
+        Setting::TagRetention,
+        Setting::BranchRetention,
+        Setting::GarbageCollection,
+    ] {
+        let mut t = LocalTable::new(FormatVersion::V2).await;
+        t.append(&[(1, "a")]).await;
+        let first = current_snapshot(&t);
+        for id in 2..5 {
+            t.append(&[(id, "v")]).await;
+        }
+        let head = current_snapshot(&t);
+        let set_ref = |name: &str, id, retention| TableUpdate::SetSnapshotRef {
+            ref_name: name.to_string(),
+            reference: SnapshotReference::new(id, retention),
+        };
+        let tag = move |max_ref_age_ms| {
+            set_ref("audit", first, SnapshotRetention::Tag { max_ref_age_ms })
+        };
+        t.update(vec![tag(Some(-1))]).await;
+        let change = match setting {
+            Setting::TagRetention => tag(None),
+            Setting::BranchRetention => set_ref(
+                "main",
+                head,
+                SnapshotRetention::branch(Some(10), None, None),
+            ),
+            Setting::GarbageCollection => TableUpdate::SetProperties {
+                updates: [("gc.enabled".to_string(), "false".to_string())].into(),
+            },
+        };
+        let catalog = t.racing_catalog(move |mut t| async move { t.update(vec![change]).await });
+        let expired = expire_old(&t).commit_and_list_files(&t.table, &catalog);
+        let expired = expired.await;
+        t.reload().await;
+        let left = t.table.metadata().snapshots().len();
+        match setting {
+            Setting::GarbageCollection => {
+                assert!(expired.is_err());
+                assert_eq!(left, 4);
+            }
+            Setting::BranchRetention => {
+                assert_eq!(left, 4);
+                let listed = expired.unwrap().into_unreferenced_files().unwrap();
+                assert!(listed.is_empty());
+            }
+            Setting::TagRetention => {
+                assert_eq!(left, 2);
+                assert_eq!(t.table.metadata().refs["audit"].snapshot_id, first);
+                delete_listed(&mut t, expired.unwrap()).await;
+                assert_eq!(t.ids().await, vec![1, 2, 3, 4]);
+            }
+        }
+    }
+}

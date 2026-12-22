@@ -146,6 +146,9 @@ pub trait Catalog: Debug + Sync + Send {
     /// may have been applied. An error of any other kind does not say whether
     /// the commit was applied. Mark an error retryable only when the commit
     /// was definitely not applied.
+    ///
+    /// An implementation that does not use [`TableCommit::apply`] must check
+    /// [`TableCommit::required_metadata_location`] atomically with the commit, or refuse the commit.
     async fn update_table(&self, commit: TableCommit) -> Result<UpdateTableResult>;
 }
 
@@ -412,12 +415,36 @@ pub struct TableCommit {
     requirements: Vec<TableRequirement>,
     /// The updates of the table.
     updates: Vec<TableUpdate>,
+    /// The metadata file of the table that the commit was planned on.
+    #[builder(default)]
+    base_metadata_location: Option<String>,
+    /// Whether the updates are only valid for exactly that metadata, beyond the requirements.
+    #[builder(default)]
+    requires_base_metadata: bool,
 }
 
 impl TableCommit {
     /// Return the table identifier.
     pub fn identifier(&self) -> &TableIdent {
         &self.ident
+    }
+
+    /// The metadata location that the table must still have when the commit is applied.
+    ///
+    /// Set if the requirements do not cover everything that the commit was planned on.
+    pub fn required_metadata_location(&self) -> Option<&str> {
+        self.base_metadata_location
+            .as_deref()
+            .filter(|_| self.requires_base_metadata)
+    }
+
+    /// Checks only the requirements, as a REST server does.
+    #[cfg(test)]
+    pub(crate) fn without_optional_base_metadata(mut self) -> Self {
+        if !self.requires_base_metadata {
+            self.base_metadata_location = None;
+        }
+        self
     }
 
     /// Take all requirements.
@@ -435,7 +462,26 @@ impl TableCommit {
     ///
     /// Returns a new [`Table`] with updated metadata,
     /// or an error if validation or application fails.
+    ///
+    /// Fails with a retryable [`CommitErrorKind::Conflict`] if the table has another metadata
+    /// file than the one that the commit was planned on.
     pub fn apply(self, table: Table) -> Result<Table> {
+        self.apply_to(table)
+            .map_err(Error::raised_before_commit_request)
+    }
+
+    fn apply_to(self, table: Table) -> Result<Table> {
+        if let Some(base) = &self.base_metadata_location
+            && table.metadata_location() != Some(base)
+        {
+            return Err(Error::new(
+                ErrorKind::Commit(CommitErrorKind::Conflict),
+                "The table changed after the commit was planned",
+            )
+            .with_context("planned on", base)
+            .with_retryable(true));
+        }
+
         // check requirements
         for requirement in self.requirements {
             requirement.check(Some(table.metadata()))?;
@@ -1185,10 +1231,11 @@ mod tests {
         ViewRepresentations, ViewVersion,
     };
     use crate::table::Table;
+    use crate::test_utils::lakehouse::LocalTable;
     use crate::test_utils::test_runtime;
     use crate::{
-        ErrorKind, NamespaceIdent, TableCommit, TableCreation, TableIdent, TableRequirement,
-        TableUpdate,
+        CommitErrorKind, ErrorKind, NamespaceIdent, TableCommit, TableCreation, TableIdent,
+        TableRequirement, TableUpdate,
     };
 
     #[test]
@@ -2007,7 +2054,7 @@ mod tests {
             metadata.current_snapshot_id().unwrap(),
         )]] {
             let error = apply(refused).err().unwrap();
-            let conflict = ErrorKind::Commit(crate::CommitErrorKind::Conflict);
+            let conflict = ErrorKind::Commit(CommitErrorKind::Conflict);
             assert_eq!(error.kind(), conflict);
             assert!(error.retryable());
         }
@@ -2558,6 +2605,36 @@ mod tests {
                 key_id: "a".to_string(),
             },
         );
+    }
+
+    #[tokio::test]
+    async fn test_commit_does_not_apply_to_a_table_that_moved() {
+        let mut t = LocalTable::new(FormatVersion::V2).await;
+        let planned_on = t.table.metadata_location().map(str::to_string);
+        let commit = |requires_base_metadata| {
+            TableCommit::builder()
+                .ident(t.table.identifier().clone())
+                .requirements(vec![])
+                .updates(vec![])
+                .base_metadata_location(planned_on.clone())
+                .requires_base_metadata(requires_base_metadata)
+                .build()
+        };
+        let (optional, required) = (commit(false), commit(true));
+        assert_eq!(optional.required_metadata_location(), None);
+        assert_eq!(required.required_metadata_location(), planned_on.as_deref());
+        assert!(commit(true).apply(t.table.clone()).is_ok());
+
+        t.update(vec![TableUpdate::SetProperties {
+            updates: HashMap::from([("a".to_string(), "b".to_string())]),
+        }])
+        .await;
+        for commit in [optional, required] {
+            let error = commit.apply(t.table.clone()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
+            assert!(error.retryable());
+            assert!(error.is_before_commit_request());
+        }
     }
 
     #[test]

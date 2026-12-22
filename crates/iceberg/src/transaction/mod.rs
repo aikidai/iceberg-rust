@@ -89,7 +89,7 @@ use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWi
 pub use update_schema::AddColumn;
 
 use crate::error::Result;
-use crate::spec::{PartitionSpecRef, TableProperties};
+use crate::spec::{PartitionSpecRef, TableMetadata, TableProperties};
 use crate::table::Table;
 use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
@@ -143,15 +143,19 @@ impl Transaction {
     }
 
     pub(crate) fn update_table_metadata(table: Table, updates: &[TableUpdate]) -> Result<Table> {
-        let mut metadata_builder = table.metadata().clone().into_builder(None);
-        for update in updates {
-            metadata_builder = update.clone().apply(metadata_builder)?;
-        }
+        let metadata = Self::updated_metadata(table.metadata(), updates)?;
+        table.into_builder().metadata(metadata).build()
+    }
 
-        table
-            .into_builder()
-            .metadata(metadata_builder.build()?.metadata)
-            .build()
+    fn updated_metadata(
+        metadata: &TableMetadata,
+        updates: &[TableUpdate],
+    ) -> Result<TableMetadata> {
+        let mut builder = metadata.clone().into_builder(None);
+        for update in updates {
+            builder = update.clone().apply(builder)?;
+        }
+        Ok(builder.build()?.metadata)
     }
 
     /// Applies an [`ActionCommit`] to the given [`Table`], returning a new [`Table`] with updated metadata.
@@ -276,6 +280,8 @@ impl Transaction {
     /// - [`CommitErrorKind::StateUnknown`] if it cannot be determined whether the commit was
     ///   applied. The files written for it must not be deleted.
     /// - [`CommitErrorKind::TableReplaced`] if the table is another one by now.
+    /// - [`ErrorKind::FeatureUnsupported`] if the catalog cannot make sure that the table did not
+    ///   change since the commit was planned, and the commit needs that. Expiring snapshots does.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
         if self.table.readonly() {
             return Err(Error::new(
@@ -321,9 +327,19 @@ impl Transaction {
     }
 
     async fn do_commit(&mut self, catalog: &dyn Catalog) -> Result<Table> {
-        let refreshed = catalog.load_table(self.table.identifier()).await?;
+        let refreshed = match (
+            catalog.load_table(self.table.identifier()).await,
+            &self.pending_attempt,
+        ) {
+            (Ok(refreshed), _) => refreshed,
+            (Err(error), None) => return Err(error),
+            (Err(error), Some(attempt)) => return Err(attempt.unknown_after_reload(error)),
+        };
 
         if self.table.metadata().uuid() != refreshed.metadata().uuid() {
+            if let Some(attempt) = &self.pending_attempt {
+                return Err(attempt.unknown(commit_outcome::REPLACED));
+            }
             return Err(Error::new(
                 ErrorKind::Commit(CommitErrorKind::TableReplaced),
                 "The table was replaced by another table with the same name",
@@ -348,6 +364,7 @@ impl Transaction {
         let mut current_table = self.table.clone();
         let mut existing_updates: Vec<TableUpdate> = vec![];
         let mut existing_requirements: Vec<TableRequirement> = vec![];
+        let mut requires_base_metadata = false;
         if let Some(spec) = &self.required_default_spec {
             // The id of a removed spec can be used again.
             if refreshed.metadata().default_partition_spec() != spec {
@@ -364,6 +381,7 @@ impl Transaction {
 
         for entry in self.actions.iter_mut() {
             let action_commit = entry.commit(&current_table).await?;
+            requires_base_metadata |= action_commit.requires_base_metadata();
             // apply action commit to current_table
             current_table = Self::apply(
                 current_table,
@@ -373,18 +391,28 @@ impl Transaction {
             )?;
         }
 
+        if requires_base_metadata {
+            self.table.metadata_location_result()?;
+        }
         let table_commit = TableCommit::builder()
             .ident(self.table.identifier().to_owned())
             .updates(existing_updates.clone())
             .requirements(existing_requirements)
+            .base_metadata_location(self.table.metadata_location().map(str::to_string))
+            .requires_base_metadata(requires_base_metadata)
             .build();
 
         let result = match catalog.update_table(table_commit).await {
             Ok(result) => result,
             Err(error) => {
-                let attempt = Attempt {
-                    base: self.table.clone(),
-                    updates: existing_updates,
+                if !error.is_before_commit_request() {
+                    self.pending_attempt = Some(Attempt {
+                        base: self.table.clone(),
+                        updates: existing_updates,
+                    });
+                }
+                let Some(attempt) = self.pending_attempt.take() else {
+                    return Err(error);
                 };
                 let (result, attempt) = attempt.resolve(catalog, error).await;
                 self.pending_attempt = attempt;

@@ -1250,7 +1250,7 @@ mod tests {
         let (load_s0, load_s1) = (s0.clone(), s1.clone());
         mock_catalog
             .expect_load_table()
-            .times(3)
+            .times(2)
             .returning_st(move |_| {
                 let table = if loads.fetch_add(1, Ordering::SeqCst) == 0 {
                     load_s0.clone()

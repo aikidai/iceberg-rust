@@ -915,6 +915,14 @@ impl Catalog for GlueCatalog {
 
         let (current_table, current_version_id) =
             self.load_table_with_version_id(&table_ident).await?;
+        if commit.required_metadata_location().is_some() && current_version_id.is_none() {
+            return Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "Glue returned no version ID, so it cannot make sure that the table did not \
+                 change since the commit was planned",
+            )
+            .with_context("table", table_ident.to_string()));
+        }
         let current_metadata_location = current_table.metadata_location_result()?.to_string();
         let base_metadata = current_table.metadata_ref();
 
@@ -1018,7 +1026,7 @@ mod tests {
 
     use aws_sdk_glue::config::retry::RetryConfig;
     use aws_sdk_glue::config::{BehaviorVersion, Credentials, Region};
-    use iceberg::spec::{Schema, TableProperties};
+    use iceberg::spec::{Operation, Schema, Snapshot, Summary, TableProperties};
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
 
     use super::*;
@@ -1026,6 +1034,28 @@ mod tests {
     const CONFLICT: (usize, &str) = (400, "ConcurrentModificationException");
     const THROTTLED: (usize, &str) = (400, "ThrottlingException");
     const SERVER_ERROR: (usize, &str) = (500, "InternalServiceException");
+
+    fn catalog_at(url: String, file_io: FileIO) -> GlueCatalog {
+        let config = aws_sdk_glue::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("id", "secret", None, None, "test"))
+            .endpoint_url(url)
+            .retry_config(RetryConfig::standard().with_initial_backoff(Duration::from_millis(1)))
+            .build();
+        GlueCatalog {
+            name: "glue".to_string(),
+            properties: GlueCatalogProperties {
+                uri: None,
+                catalog_id: None,
+                warehouse: "memory://warehouse".to_string(),
+            },
+            client: GlueClient(aws_sdk_glue::Client::from_conf(config)),
+            file_io,
+            runtime: Runtime::current(),
+            kms_client: None,
+        }
+    }
 
     /// Commits a property update to a table in a Glue that answers
     /// `UpdateTable` with each of `responses` in turn. With `applies_first`,
@@ -1096,26 +1126,7 @@ mod tests {
                 .await;
         }
 
-        let config = aws_sdk_glue::Config::builder()
-            .behavior_version(BehaviorVersion::latest())
-            .region(Region::new("us-east-1"))
-            .credentials_provider(Credentials::new("id", "secret", None, None, "test"))
-            .endpoint_url(server.url())
-            .retry_config(RetryConfig::standard().with_initial_backoff(Duration::from_millis(1)))
-            .build();
-        let catalog = GlueCatalog {
-            name: "glue".to_string(),
-            properties: GlueCatalogProperties {
-                uri: None,
-                catalog_id: None,
-                warehouse: "memory://warehouse".to_string(),
-            },
-            client: GlueClient(aws_sdk_glue::Client::from_conf(config)),
-            file_io,
-            runtime: Runtime::current(),
-            kms_client: None,
-        };
-
+        let catalog = catalog_at(server.url(), file_io);
         let table = catalog
             .load_table(&TableIdent::from_strs(["db", "t"])?)
             .await?;
@@ -1125,6 +1136,60 @@ mod tests {
             .apply(tx)?
             .commit(&catalog)
             .await
+    }
+
+    #[tokio::test]
+    async fn test_expiry_is_refused_without_a_version_id() {
+        let file_io = FileIO::new_with_memory();
+        let creation = TableCreation::builder()
+            .name("t".to_string())
+            .location("memory://warehouse/db/t".to_string())
+            .schema(Schema::builder().build().unwrap())
+            .build();
+        let unreferenced = Snapshot::builder()
+            .with_snapshot_id(1)
+            .with_sequence_number(1)
+            .with_timestamp_ms(1)
+            .with_manifest_list("memory://warehouse/db/t/metadata/list.avro")
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::new(),
+            })
+            .build();
+        let metadata = TableMetadataBuilder::from_table_creation(creation).unwrap();
+        let metadata = metadata.add_snapshot(unreferenced).unwrap();
+        let metadata = metadata.build().unwrap().metadata;
+        let location = MetadataLocation::try_new_with_metadata(&metadata).unwrap();
+        metadata.write_to(&file_io, &location).await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let response = serde_json::json!({"Table": {
+            "Name": "t",
+            "DatabaseName": "db",
+            "Parameters": {
+                "table_type": "ICEBERG",
+                "metadata_location": location.to_string(),
+            },
+        }});
+        let _get_table = server
+            .mock("POST", "/")
+            .match_header("x-amz-target", "AWSGlue.GetTable")
+            .with_body(response.to_string())
+            .create_async()
+            .await;
+        let update_table = server
+            .mock("POST", "/")
+            .match_header("x-amz-target", "AWSGlue.UpdateTable")
+            .expect(0)
+            .create_async()
+            .await;
+        let catalog = catalog_at(server.url(), file_io);
+        let ident = TableIdent::from_strs(["db", "t"]).unwrap();
+        let table = catalog.load_table(&ident).await.unwrap();
+        let tx = Transaction::new(&table);
+        let tx = tx.expire_snapshots().apply(tx).unwrap();
+        let error = tx.commit(&catalog).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::FeatureUnsupported);
+        update_table.assert_async().await;
     }
 
     #[tokio::test]

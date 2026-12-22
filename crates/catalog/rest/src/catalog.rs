@@ -1353,6 +1353,15 @@ impl SessionCatalog for RestSessionCatalog {
         context: &SessionContext,
         mut commit: TableCommit,
     ) -> Result<UpdateTableResult> {
+        // The REST specification has no requirement for it, so the server could not check it.
+        if commit.required_metadata_location().is_some() {
+            return Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "The REST catalog cannot apply a commit, such as expiring snapshots, that is only \
+                 valid if nothing in the table changed since it was planned",
+            )
+            .with_context("table", commit.identifier().to_string()));
+        }
         let client = &self.client;
 
         let request = HttpRequest::build(
@@ -5602,6 +5611,51 @@ mod tests {
         config_mock.assert_async().await;
         update_table_mock.assert_async().await;
         load_table_mock.assert_async().await
+    }
+
+    #[tokio::test]
+    async fn test_expiry_is_refused_without_a_request() {
+        let file = File::open(format!(
+            "{}/testdata/load_table_response.json",
+            env!("CARGO_MANIFEST_DIR")
+        ));
+        let mut response: serde_json::Value = serde_json::from_reader(file.unwrap()).unwrap();
+        let snapshots = response["metadata"]["snapshots"].as_array_mut().unwrap();
+        let mut unreferenced = snapshots[0].clone();
+        unreferenced["snapshot-id"] = 1.into();
+        snapshots.push(unreferenced);
+
+        let mut server = Server::new_async().await;
+        let _config_mock = create_config_mock(&mut server).await;
+        let _load_table_mock = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .with_status(200)
+            .with_body(response.to_string())
+            .create_async()
+            .await;
+        let update_table_mock = server
+            .mock("POST", "/v1/namespaces/ns1/tables/test1")
+            .expect(0)
+            .create_async()
+            .await;
+        let catalog = RestCatalog::new(
+            SessionContext::empty(),
+            RestCatalogTestFixture::builder().uri(server.url()).build(),
+            None,
+            Some(Arc::new(LocalFsStorageFactory)),
+            Runtime::current(),
+            None,
+        )
+        .await
+        .unwrap();
+        let ident = TableIdent::from_strs(["ns1", "test1"]).unwrap();
+        let table = catalog.load_table(&ident).await.unwrap();
+
+        let tx = Transaction::new(&table);
+        let tx = tx.expire_snapshots().apply(tx).unwrap();
+        let error = tx.commit(&catalog).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::FeatureUnsupported);
+        update_table_mock.assert_async().await;
     }
 
     #[tokio::test]
