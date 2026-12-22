@@ -32,9 +32,13 @@ use crate::metadata_columns::{
     RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER, RESERVED_FIELD_ID_ROW_ID,
     schema_with_row_lineage,
 };
-use crate::spec::{DataFile, Datum, FormatVersion, NestedField, PrimitiveType, Schema, Type};
+use crate::spec::{
+    DataFile, Datum, FormatVersion, ManifestContentType, ManifestFile, NestedField, PrimitiveType,
+    Schema, Type,
+};
 use crate::test_utils::lakehouse::{LocalTable, lineage_rows};
 use crate::transaction::{ApplyTransactionAction, Transaction};
+use crate::writer::base_writer::deletion_vector_writer::DeletionVectorWriter;
 use crate::{CommitErrorKind, ErrorKind, Result};
 
 fn row(
@@ -389,4 +393,116 @@ async fn test_commit_that_races_an_upgrade_gets_row_ids() {
     let catalog = t.racing_rest_catalog(|mut t| async move { t.upgrade(FormatVersion::V3).await });
     t.table = tx.commit(&catalog).await.unwrap();
     assert_eq!(t.rows().await, vec![(1, "a".to_string(), Some(0), Some(1))]);
+}
+
+/// The current snapshot's manifests, whose first row IDs must follow from their order.
+async fn checked_manifests(t: &LocalTable) -> Vec<ManifestFile> {
+    let snapshot = t.table.metadata().current_snapshot().unwrap();
+    let list = t.table.manifest_list_reader(snapshot).load().await.unwrap();
+    if let Some((mut next, _)) = snapshot.row_range() {
+        for manifest in list.entries() {
+            if manifest.content == ManifestContentType::Deletes {
+                assert_eq!(manifest.first_row_id, None);
+            } else if manifest.first_row_id >= Some(next) {
+                assert_eq!(manifest.first_row_id, Some(next));
+                next += manifest.added_rows_count.unwrap() + manifest.existing_rows_count.unwrap();
+            }
+        }
+        assert_eq!(next, t.table.metadata().next_row_id());
+    }
+    list.entries().to_vec()
+}
+
+#[tokio::test]
+async fn test_new_manifests_are_listed_first() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Commit {
+        Append,
+        Overwrite,
+        Rewrite,
+        RowDelta,
+    }
+    for upgrade in [false, true] {
+        for commit in [
+            Commit::Append,
+            Commit::Overwrite,
+            Commit::Rewrite,
+            Commit::RowDelta,
+        ] {
+            let context = format!("{commit:?}, upgrade: {upgrade}");
+            let mut t = LocalTable::new(FormatVersion::V2).await;
+            let old = t.append(&[(1, "a"), (2, "b")]).await;
+            let kept = t.append(&[(3, "c"), (4, "d"), (5, "e")]).await;
+            if commit != Commit::Append {
+                let delete = t.equality_deletes(None, &[4]).await;
+                t.commit_deletes(vec![delete]).await;
+            }
+            if upgrade {
+                t.upgrade(FormatVersion::V3).await;
+            }
+            let before = checked_manifests(&t).await;
+
+            let schema = t.table.metadata().current_schema().clone();
+            let new = [(1, "a"), (2, "b")];
+            let new = t.write(schema, None, vec![t.batch(&new)]).await;
+            let new_path = new[0].file_path().to_string();
+            let tx = Transaction::new(&t.table);
+            let tx = match commit {
+                Commit::Append => tx.fast_append().add_data_files(new).apply(tx),
+                Commit::Overwrite => {
+                    let action = tx.overwrite().delete_data_files([old]);
+                    action.add_data_files(new).apply(tx)
+                }
+                Commit::Rewrite => {
+                    let action = tx.rewrite_files().delete_data_files([old]);
+                    action.add_data_files(new).apply(tx)
+                }
+                Commit::RowDelta => {
+                    let action = tx.row_delta().add_data_files(new);
+                    if upgrade {
+                        let mut writer = DeletionVectorWriter::new(&t.table);
+                        writer.delete(kept.file_path(), [0]);
+                        let vectors = writer.close().await.unwrap();
+                        action.add_deletion_vectors(vectors).apply(tx)
+                    } else {
+                        let delete = t.equality_deletes(None, &[3]).await;
+                        action.add_unchecked_delete_files([delete]).apply(tx)
+                    }
+                }
+            };
+            t.table = tx.unwrap().commit(t.catalog.as_ref()).await.unwrap();
+
+            let manifests = checked_manifests(&t).await;
+            let own = t.table.metadata().current_snapshot_id().unwrap();
+            let is_added = |m: &ManifestFile| m.added_snapshot_id == own && m.has_added_files();
+            let added = manifests.iter().take_while(|m| is_added(m)).count();
+            assert_eq!(
+                added,
+                1 + usize::from(commit == Commit::RowDelta),
+                "{context}"
+            );
+            assert!(!manifests[added..].iter().any(is_added), "{context}");
+            let unchanged = |m: &&ManifestFile| m.added_snapshot_id != own;
+            let paths = manifests.iter().filter(unchanged).map(|m| &m.manifest_path);
+            let earlier = before.iter().map(|m| &m.manifest_path);
+            let earlier =
+                earlier.filter(|path| manifests.iter().any(|m| m.manifest_path == **path));
+            assert!(paths.eq(earlier), "{context}");
+
+            let live = t.live(ManifestContentType::Data).await;
+            assert_eq!(live[0].file_path(), new_path, "{context}");
+            if upgrade && commit == Commit::Append {
+                let rows = t.rows().await;
+                let row_id =
+                    |id, row_id| rows.iter().any(|row| (row.0, row.2) == (id, Some(row_id)));
+                // The new file's rows come first, then those of the last commit before the upgrade.
+                assert!(
+                    [(1, 0), (2, 1), (3, 2), (4, 3), (5, 4), (1, 5), (2, 6)]
+                        .iter()
+                        .all(|(id, expected)| row_id(*id, *expected))
+                );
+                assert_eq!(rows.len(), 7);
+            }
+        }
+    }
 }

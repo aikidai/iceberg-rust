@@ -257,16 +257,13 @@ impl MergingSnapshotProducer {
         // has nothing left to contribute; dropping it keeps the manifest list
         // from growing with every commit. This commit's own rewrites stay even
         // when delete-only, since they record what it removed.
-        let mut manifests: Vec<ManifestFile> = manifests
-            .into_iter()
-            .filter(|m| {
-                m.has_added_files() || m.has_existing_files() || m.added_snapshot_id == snapshot_id
-            })
-            .collect();
+        let kept = manifests.into_iter().filter(|m| {
+            m.has_added_files() || m.has_existing_files() || m.added_snapshot_id == snapshot_id
+        });
 
-        manifests.extend(
-            Self::added_manifests(&self.intent, &mut self.added_manifests, &mut ctx).await?,
-        );
+        let mut manifests =
+            Self::added_manifests(&self.intent, &mut self.added_manifests, &mut ctx).await?;
+        manifests.extend(kept);
 
         let manifest_list_path = self.next_manifest_list_path(table, snapshot_id)?;
 
@@ -1345,12 +1342,12 @@ mod tests {
         }
         // a.parquet held row ids 0..5, so the snapshot's range starts at 5.
         assert_eq!(first_row_ids, vec![
+            (ManifestStatus::Added, "test/b.parquet".to_string(), Some(5)),
             (
                 ManifestStatus::Deleted,
                 "test/a.parquet".to_string(),
                 Some(0)
             ),
-            (ManifestStatus::Added, "test/b.parquet".to_string(), Some(5)),
         ]);
     }
 
