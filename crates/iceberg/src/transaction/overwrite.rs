@@ -203,7 +203,8 @@ impl TransactionAction for OverwriteAction {
 mod tests {
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
-        DataContentType, DataFile, ManifestContentType, ManifestList, ManifestStatus, Operation,
+        DataContentType, DataFile, FormatVersion, ManifestContentType, ManifestList,
+        ManifestStatus, Operation,
     };
     use crate::table::Table;
     use crate::test_utils::{append_to, commit_with_fresh_state, data_file};
@@ -458,6 +459,7 @@ mod tests {
             .name(table.identifier().name().to_string())
             .schema((**metadata.current_schema()).clone())
             .partition_spec((**metadata.default_partition_spec()).clone())
+            .format_version(FormatVersion::V3)
             .build();
         let tx = Transaction::new(&table);
         let tx = tx
