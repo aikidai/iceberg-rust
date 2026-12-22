@@ -3575,6 +3575,7 @@ impl iceberg::transaction::AddColumn
 pub fn iceberg::transaction::AddColumn::builder() -> AddColumnBuilder<((), (), (), (), (), (), ())>
 pub struct iceberg::transaction::ExpireSnapshotsAction
 impl iceberg::transaction::ExpireSnapshotsAction
+impl iceberg::transaction::ExpireSnapshotsAction
 pub fn iceberg::transaction::ExpireSnapshotsAction::expire_older_than_ms(self, older_than_ms: i64) -> Self
 pub fn iceberg::transaction::ExpireSnapshotsAction::expire_snapshot_ids(self, snapshot_ids: impl core::iter::traits::collect::IntoIterator<Item = i64>) -> Self
 pub fn iceberg::transaction::ExpireSnapshotsAction::retain_last(self, retain_last: usize) -> Self
@@ -3628,6 +3629,7 @@ pub fn iceberg::transaction::Transaction::replace_sort_order(&self) -> iceberg::
 pub fn iceberg::transaction::Transaction::require_default_partition_spec(self) -> Self
 pub fn iceberg::transaction::Transaction::row_delta(&self) -> iceberg::transaction::RowDeltaAction
 pub fn iceberg::transaction::Transaction::update_location(&self) -> iceberg::transaction::UpdateLocationAction
+pub fn iceberg::transaction::Transaction::update_partition_spec(&self) -> iceberg::transaction::UpdatePartitionSpecAction
 pub fn iceberg::transaction::Transaction::update_schema(&self) -> iceberg::transaction::UpdateSchemaAction
 pub fn iceberg::transaction::Transaction::update_statistics(&self) -> iceberg::transaction::UpdateStatisticsAction
 pub fn iceberg::transaction::Transaction::update_table_properties(&self) -> iceberg::transaction::UpdatePropertiesAction
@@ -3637,6 +3639,16 @@ impl iceberg::transaction::UpdateLocationAction
 pub fn iceberg::transaction::UpdateLocationAction::set_location(self, location: alloc::string::String) -> Self
 impl core::clone::Clone for iceberg::transaction::UpdateLocationAction
 pub fn iceberg::transaction::UpdateLocationAction::clone(&self) -> iceberg::transaction::UpdateLocationAction
+pub struct iceberg::transaction::UpdatePartitionSpecAction
+impl iceberg::transaction::UpdatePartitionSpecAction
+pub fn iceberg::transaction::UpdatePartitionSpecAction::add_field(self, name: impl core::convert::Into<alloc::string::String>, source: impl core::convert::Into<alloc::string::String>, transform: iceberg::spec::Transform) -> Self
+pub fn iceberg::transaction::UpdatePartitionSpecAction::remove_field(self, name: impl core::convert::Into<alloc::string::String>) -> Self
+pub fn iceberg::transaction::UpdatePartitionSpecAction::rename_field(self, name: impl core::convert::Into<alloc::string::String>, new_name: impl core::convert::Into<alloc::string::String>) -> Self
+pub fn iceberg::transaction::UpdatePartitionSpecAction::require_snapshot(self, snapshot_id: core::option::Option<i64>) -> Self
+impl core::clone::Clone for iceberg::transaction::UpdatePartitionSpecAction
+pub fn iceberg::transaction::UpdatePartitionSpecAction::clone(&self) -> iceberg::transaction::UpdatePartitionSpecAction
+impl core::fmt::Debug for iceberg::transaction::UpdatePartitionSpecAction
+pub fn iceberg::transaction::UpdatePartitionSpecAction::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct iceberg::transaction::UpdatePropertiesAction
 impl iceberg::transaction::UpdatePropertiesAction
 pub fn iceberg::transaction::UpdatePropertiesAction::remove(self, key: alloc::string::String) -> Self

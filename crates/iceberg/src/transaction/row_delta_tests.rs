@@ -25,7 +25,7 @@ use crate::metadata_columns::{
 };
 use crate::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, Literal, ManifestContentType,
-    Operation, Struct, Transform, UnboundPartitionField, UnboundPartitionSpec,
+    Operation, Struct,
 };
 use crate::table::Table;
 use crate::test_utils::lakehouse::LocalTable;
@@ -44,12 +44,6 @@ async fn vectors(table: &Table, deletes: &[(&str, &[u64])]) -> DeletionVectors {
 fn row_delta(table: &Table, build: impl FnOnce(RowDeltaAction) -> RowDeltaAction) -> Transaction {
     let tx = Transaction::new(table);
     build(tx.row_delta()).apply(tx).unwrap()
-}
-
-async fn delete(t: &mut LocalTable, deletes: &[(&str, &[u64])]) {
-    let vectors = vectors(&t.table, deletes).await;
-    let tx = row_delta(&t.table, |action| action.add_deletion_vectors(vectors));
-    t.table = tx.commit(t.catalog.as_ref()).await.unwrap();
 }
 
 fn overwrite(table: &Table, old: &DataFile, new: Vec<DataFile>) -> Transaction {
@@ -92,12 +86,12 @@ async fn test_second_vector_merges_and_replaces_the_first() {
     let file = t.append(&rows).await;
     let before = t.rows().await;
 
-    delete(&mut t, &[(file.file_path(), &[1, 3])]).await;
+    t.delete(&[(file.file_path(), &[1, 3])]).await;
     let first = live_deletes(&t).await;
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].record_count(), 2);
 
-    delete(&mut t, &[(file.file_path(), &[3, 5])]).await;
+    t.delete(&[(file.file_path(), &[3, 5])]).await;
     let live = live_deletes(&t).await;
     assert_eq!(live.len(), 1);
     assert_ne!(live[0].file_path(), first[0].file_path());
@@ -126,12 +120,13 @@ async fn test_replacing_one_vector_keeps_the_others_of_its_puffin_file() {
     let mut t = LocalTable::new(FormatVersion::V3).await;
     let a = t.append(&[(1, "a"), (2, "b")]).await;
     let b = t.append(&[(3, "c"), (4, "d")]).await;
-    delete(&mut t, &[(a.file_path(), &[0]), (b.file_path(), &[1])]).await;
+    t.delete(&[(a.file_path(), &[0]), (b.file_path(), &[1])])
+        .await;
     let first = live_deletes(&t).await;
     assert_eq!(first.len(), 2);
     assert_eq!(first[0].file_path(), first[1].file_path());
 
-    delete(&mut t, &[(a.file_path(), &[1])]).await;
+    t.delete(&[(a.file_path(), &[1])]).await;
     let files: HashSet<_> = live_deletes(&t)
         .await
         .iter()
@@ -190,7 +185,7 @@ async fn test_vector_merges_position_delete_files_from_before_the_upgrade() {
     assert_eq!(t.ids().await, vec![2, 3, 4, 11]);
 
     t.upgrade(FormatVersion::V3).await;
-    delete(&mut t, &[(a.file_path(), &[2])]).await;
+    t.delete(&[(a.file_path(), &[2])]).await;
     assert_eq!(t.ids().await, vec![3, 4, 11]);
 
     let live = live_deletes(&t).await;
@@ -198,7 +193,8 @@ async fn test_vector_merges_position_delete_files_from_before_the_upgrade() {
     assert!(live.iter().any(|f| f.file_path() == both.file_path()));
     assert!(live.iter().any(|f| f.record_count() == 3));
 
-    delete(&mut t, &[(a.file_path(), &[3]), (b.file_path(), &[1])]).await;
+    t.delete(&[(a.file_path(), &[3]), (b.file_path(), &[1])])
+        .await;
     assert_eq!(t.ids().await, vec![4]);
 }
 
@@ -276,7 +272,7 @@ async fn test_vector_must_match_its_data_file() {
 async fn test_vector_must_replace_the_existing_one() {
     let mut t = LocalTable::new(FormatVersion::V3).await;
     let file = t.append(&[(1, "a"), (2, "b")]).await;
-    delete(&mut t, &[(file.file_path(), &[0])]).await;
+    t.delete(&[(file.file_path(), &[0])]).await;
     let second = vectors(&t.table, &[(file.file_path(), &[1])]).await;
     let tx = row_delta(&t.table, |action| {
         action.add_delete_files(second.delete_files().to_vec())
@@ -292,7 +288,7 @@ async fn test_concurrent_deletes_of_the_same_file_conflict() {
         let position = 3 - ids.len() as u64;
         let stale = vectors(&t.table, &[(file.file_path(), &[position])]).await;
         let stale = row_delta(&t.table, |action| action.add_deletion_vectors(stale));
-        delete(&mut t, &[(file.file_path(), &[position - 1])]).await;
+        t.delete(&[(file.file_path(), &[position - 1])]).await;
         assert_conflict(stale.commit(t.catalog.as_ref()).await);
         assert_eq!(t.ids().await, ids);
     }
@@ -303,7 +299,7 @@ async fn test_vectors_for_an_older_snapshot_than_the_transaction_conflict() {
     let mut t = LocalTable::new(FormatVersion::V3).await;
     let file = t.append(&[(1, "a"), (2, "b"), (3, "c")]).await;
     let stale = vectors(&t.table, &[(file.file_path(), &[0])]).await;
-    delete(&mut t, &[(file.file_path(), &[1])]).await;
+    t.delete(&[(file.file_path(), &[1])]).await;
     let tx = row_delta(&t.table, |action| action.add_deletion_vectors(stale));
     assert_conflict(tx.commit(t.catalog.as_ref()).await);
 }
@@ -329,7 +325,7 @@ async fn test_unrelated_concurrent_commits_do_not_conflict() {
     let planned = vectors(&t.table, &[(a.file_path(), &[0])]).await;
     let planned = row_delta(&t.table, |action| action.add_deletion_vectors(planned));
     t.append(&[(5, "e")]).await;
-    delete(&mut t, &[(b.file_path(), &[0])]).await;
+    t.delete(&[(b.file_path(), &[0])]).await;
     t.table = planned.commit(t.catalog.as_ref()).await.unwrap();
     assert_eq!(t.ids().await, vec![2, 4, 5]);
 }
@@ -358,7 +354,8 @@ async fn test_overwrite_removes_the_deletes_of_removed_files() {
     let mut t = LocalTable::new(FormatVersion::V3).await;
     let a = t.append(&[(1, "a"), (2, "b")]).await;
     let b = t.append(&[(3, "c"), (4, "d")]).await;
-    delete(&mut t, &[(a.file_path(), &[0]), (b.file_path(), &[0])]).await;
+    t.delete(&[(a.file_path(), &[0]), (b.file_path(), &[0])])
+        .await;
     t.table = overwrite(&t.table, &a, vec![])
         .commit(t.catalog.as_ref())
         .await
@@ -408,7 +405,7 @@ async fn test_overwrite_conflicts_with_deletes_committed_since_planning() {
                 let deletes = t.position_deletes(None, &[(a.file_path(), 0)]).await;
                 t.commit_deletes(vec![deletes]).await;
             } else {
-                delete(&mut t, &[(a.file_path(), &[0])]).await;
+                t.delete(&[(a.file_path(), &[0])]).await;
             }
             assert_eq!(t.ids().await, vec![2]);
             assert_conflict(stale.commit(t.catalog.as_ref()).await);
@@ -418,18 +415,7 @@ async fn test_overwrite_conflicts_with_deletes_committed_since_planning() {
 
 #[tokio::test]
 async fn test_overwrite_ignores_new_deletes_in_other_partitions() {
-    let spec = UnboundPartitionSpec::builder()
-        .add_partition_field(
-            UnboundPartitionField::builder()
-                .source_ids(vec![1])
-                .name("id".to_string())
-                .transform(Transform::Identity)
-                .build()
-                .unwrap(),
-        )
-        .unwrap()
-        .build();
-    let mut t = LocalTable::with_spec(FormatVersion::V3, Some(spec)).await;
+    let mut t = LocalTable::with_spec(FormatVersion::V3, Some(LocalTable::by_id())).await;
     let partition = |id| Some(Struct::from_iter([Some(Literal::int(id))]));
     let a = t.append_in(partition(1), &[(1, "a")]).await;
     t.append_in(partition(2), &[(2, "b")]).await;

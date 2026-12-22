@@ -35,11 +35,12 @@ use crate::metadata_columns::{
 };
 use crate::spec::{
     DataContentType, DataFile, FormatVersion, ManifestContentType, ManifestEntryRef, NestedField,
-    PartitionKey, PrimitiveType, Schema, SchemaRef, Struct, TableProperties, Type,
-    UnboundPartitionSpec,
+    PartitionKey, PrimitiveType, Schema, SchemaRef, Struct, TableProperties, Transform, Type,
+    UnboundPartitionField, UnboundPartitionSpec,
 };
 use crate::table::Table;
 use crate::transaction::{ApplyTransactionAction, Transaction};
+use crate::writer::base_writer::deletion_vector_writer::DeletionVectorWriter;
 use crate::writer::base_writer::position_delete_writer::position_delete_schema;
 use crate::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
 
@@ -105,6 +106,21 @@ impl LocalTable {
             catalog: Arc::new(catalog),
             table,
         }
+    }
+
+    /// A spec that partitions by `id`.
+    pub(crate) fn by_id() -> UnboundPartitionSpec {
+        UnboundPartitionSpec::builder()
+            .add_partition_field(
+                UnboundPartitionField::builder()
+                    .source_ids(vec![1])
+                    .name("id")
+                    .transform(Transform::Identity)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap()
+            .build()
     }
 
     pub(crate) fn batch(&self, rows: &[(i32, &str)]) -> RecordBatch {
@@ -202,6 +218,22 @@ impl LocalTable {
             equality_ids: Some(vec![1]),
             ..files.remove(0)
         }
+    }
+
+    /// Deletes rows with deletion vectors.
+    pub(crate) async fn delete(&mut self, deletes: &[(&str, &[u64])]) {
+        let mut writer = DeletionVectorWriter::new(&self.table);
+        for (path, positions) in deletes {
+            writer.delete(*path, positions.iter().copied());
+        }
+        let vectors = writer.close().await.unwrap();
+        let tx = Transaction::new(&self.table);
+        let tx = tx
+            .row_delta()
+            .add_deletion_vectors(vectors)
+            .apply(tx)
+            .unwrap();
+        self.table = tx.commit(self.catalog.as_ref()).await.unwrap();
     }
 
     pub(crate) async fn commit_deletes(&mut self, delete_files: Vec<DataFile>) {

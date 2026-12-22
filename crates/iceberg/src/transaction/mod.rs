@@ -67,6 +67,9 @@ mod row_lineage_tests;
 pub(crate) mod snapshot;
 mod sort_order;
 mod update_location;
+mod update_partition_spec;
+#[cfg(test)]
+mod update_partition_spec_tests;
 mod update_properties;
 mod update_schema;
 mod update_statistics;
@@ -88,6 +91,7 @@ pub use crate::transaction::row_delta::RowDeltaAction;
 use crate::transaction::snapshot::conflicts::PlannedSnapshot;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
+pub use crate::transaction::update_partition_spec::UpdatePartitionSpecAction;
 pub use crate::transaction::update_properties::UpdatePropertiesAction;
 pub use crate::transaction::update_schema::UpdateSchemaAction;
 pub use crate::transaction::update_statistics::UpdateStatisticsAction;
@@ -210,6 +214,11 @@ impl Transaction {
     /// Creates an action that adds data files and row-level deletes.
     pub fn row_delta(&self) -> RowDeltaAction {
         RowDeltaAction::new(PlannedSnapshot::current(&self.table))
+    }
+
+    /// Creates an action that changes the default partition spec.
+    pub fn update_partition_spec(&self) -> UpdatePartitionSpecAction {
+        UpdatePartitionSpecAction::new()
     }
 
     /// Creates replace sort order action.
