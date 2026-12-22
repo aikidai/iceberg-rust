@@ -293,6 +293,11 @@ impl Error {
         self
     }
 
+    pub(crate) fn without_commit_rejected(mut self) -> Self {
+        self.commit_rejected = false;
+        self
+    }
+
     /// Whether the error was marked with [`Self::with_commit_rejected`].
     pub fn is_commit_rejected(&self) -> bool {
         self.commit_rejected

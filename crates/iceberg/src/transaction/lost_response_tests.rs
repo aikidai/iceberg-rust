@@ -750,6 +750,50 @@ async fn test_certain_rejection_is_retried_if_the_log_is_short() {
     }
 }
 
+/// The rejection of a retry does not prove that the catalog will not apply the first attempt.
+#[tokio::test]
+async fn test_rejection_does_not_cover_an_earlier_attempt() {
+    let conflict = || {
+        let conflict = Error::new(ErrorKind::Commit(CommitErrorKind::Conflict), "conflict");
+        conflict.with_retryable(true)
+    };
+    let denied = || Error::new(ErrorKind::Unexpected, "access denied");
+    for is_open in [false, true] {
+        for last in [conflict, denied] {
+            let mut t = LocalTable::new(FormatVersion::V2).await;
+            t.append(&[(1, "a")]).await;
+            t.table = set_property(&t, TableProperties::PROPERTY_COMMIT_NUM_RETRIES, "1").await;
+            let schema = t.table.metadata().current_schema().clone();
+            let files = t.write(schema, None, vec![t.batch(&[(2, "b")])]).await;
+            let tx = Transaction::new(&t.table);
+            let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+            let commits = Arc::new(Mutex::new(vec![]));
+            let mut catalog = MockCatalog::new();
+            let inner = t.catalog.clone();
+            catalog.expect_load_table().returning_st(move |ident| {
+                let (inner, ident) = (inner.clone(), ident.clone());
+                Box::pin(async move { inner.load_table(&ident).await })
+            });
+            let seen = commits.clone();
+            catalog.expect_update_table().returning_st(move |commit| {
+                seen.lock().unwrap().push(commit);
+                let error = match seen.lock().unwrap().len() {
+                    1 if is_open => conflict(),
+                    1 => conflict().with_commit_rejected(),
+                    _ => last().with_commit_rejected(),
+                };
+                Box::pin(async move { Err(error) })
+            });
+            let error = tx.commit(&catalog).await.err().unwrap();
+            assert_eq!(error.kind(), last().kind());
+            assert_eq!(error.is_commit_rejected(), !is_open, "{error}");
+            let mut commits = std::mem::take(&mut *commits.lock().unwrap());
+            assert_eq!(commits.len(), 2);
+            t.catalog.update_table(commits.remove(0)).await.unwrap();
+        }
+    }
+}
+
 /// The catalog finds the conflict when it applies the commit to the table it loaded.
 #[tokio::test]
 async fn test_commit_refused_before_the_request_is_retried() {

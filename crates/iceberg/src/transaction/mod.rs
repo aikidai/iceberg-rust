@@ -417,6 +417,8 @@ impl Transaction {
                 let Some(attempt) = self.pending_attempt.take() else {
                     return Err(error);
                 };
+                // The rejection says nothing about an earlier attempt, which can still be applied.
+                let error = error.without_commit_rejected();
                 let (result, attempt) = attempt.resolve(catalog, error).await;
                 self.pending_attempt = attempt;
                 return result;
