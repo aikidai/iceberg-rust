@@ -88,6 +88,7 @@ use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdat
 pub struct Transaction {
     table: Table,
     actions: Vec<TransactionActionEntry>,
+    required_default_spec_id: Option<i32>,
 }
 
 impl Transaction {
@@ -96,7 +97,19 @@ impl Transaction {
         Self {
             table: table.clone(),
             actions: vec![],
+            required_default_spec_id: None,
         }
+    }
+
+    /// Require the table's default partition spec to still be the one of the table this
+    /// transaction was created from, so that no concurrent commit can have removed it.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails with [`ErrorKind::PreconditionFailed`] if another spec is the default.
+    pub fn require_default_partition_spec(mut self) -> Self {
+        self.required_default_spec_id = Some(self.table.metadata().default_partition_spec_id());
+        self
     }
 
     pub(crate) fn update_table_metadata(table: Table, updates: &[TableUpdate]) -> Result<Table> {
@@ -273,6 +286,16 @@ impl Transaction {
         let mut current_table = self.table.clone();
         let mut existing_updates: Vec<TableUpdate> = vec![];
         let mut existing_requirements: Vec<TableRequirement> = vec![];
+        if let Some(default_spec_id) = self.required_default_spec_id {
+            if refreshed.metadata().default_partition_spec_id() != default_spec_id {
+                return Err(Error::new(
+                    ErrorKind::PreconditionFailed,
+                    "The table's default partition spec changed after the transaction started",
+                )
+                .with_context("table", self.table.identifier().to_string()));
+            }
+            existing_requirements.push(TableRequirement::DefaultSpecIdMatch { default_spec_id });
+        }
 
         for entry in self.actions.iter_mut() {
             let action_commit = entry.commit(&current_table).await?;
@@ -319,7 +342,7 @@ mod tests {
         Type,
     };
     use crate::table::{StaticTable, Table};
-    use crate::test_utils::{make_encrypted_table, test_runtime};
+    use crate::test_utils::{data_file, make_encrypted_table, test_runtime};
     use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
     use crate::{
         Catalog, CommitErrorKind, Error, ErrorKind, Labels, TableCreation, TableIdent,
@@ -815,6 +838,49 @@ mod tests {
             branch,
             TableRequirement::DefaultSpecIdMatch { default_spec_id: 0 },
         ]);
+    }
+
+    /// The spec changes before the first attempt, or between an attempt's load and its update.
+    #[tokio::test]
+    async fn test_require_default_partition_spec() {
+        for changed_before_load in [true, false] {
+            let table = make_v2_minimal_table();
+            let changed = with_bucket_partition_spec(table.clone());
+            let loads = AtomicU32::new(0);
+            let (first, later) = (table.clone(), changed.clone());
+            let mut catalog = MockCatalog::new();
+            catalog.expect_load_table().returning_st(move |_| {
+                let first_load = loads.fetch_add(1, Ordering::SeqCst) == 0;
+                let table = if first_load && !changed_before_load {
+                    first.clone()
+                } else {
+                    later.clone()
+                };
+                Box::pin(async move { Ok(table) })
+            });
+            catalog
+                .expect_update_table()
+                .times(usize::from(!changed_before_load))
+                .returning_st(move |commit| {
+                    let changed = changed.clone();
+                    Box::pin(async move {
+                        commit.apply(changed)?;
+                        unreachable!("the spec changed")
+                    })
+                });
+
+            let tx = Transaction::new(&table).require_default_partition_spec();
+            let action = tx
+                .fast_append()
+                .add_data_files([data_file(&table, "test/a.parquet", 1)]);
+            let error = action
+                .apply(tx)
+                .unwrap()
+                .commit(&catalog)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::PreconditionFailed, "{error}");
+        }
     }
 
     #[tokio::test]
