@@ -727,7 +727,7 @@ impl Catalog for S3TablesCatalog {
             .await
         {
             if attempts.all_rejected() {
-                return Err(match e.as_service_error() {
+                let error = match e.as_service_error() {
                     Some(UpdateTableMetadataLocationError::ConflictException(_)) => Error::new(
                         ErrorKind::Commit(CommitErrorKind::Conflict),
                         format!("Commit conflicted for table: {table_ident}"),
@@ -740,6 +740,11 @@ impl Catalog for S3TablesCatalog {
                     )
                     .with_source(e),
                     _ => from_aws_sdk_error(e),
+                };
+                return Err(if attempts.is_single_rejection() {
+                    error.with_commit_rejected()
+                } else {
+                    error
                 });
             }
 
@@ -904,6 +909,8 @@ mod tests {
                 (ErrorKind::Commit(CommitErrorKind::Conflict), true),
                 "{responses:?}"
             );
+            // With several attempts, the conflict can be with an applied one.
+            assert_eq!(error.is_commit_rejected(), responses.len() == 1);
         }
     }
 

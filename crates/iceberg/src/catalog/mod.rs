@@ -466,8 +466,7 @@ impl TableCommit {
     /// Fails with a retryable [`CommitErrorKind::Conflict`] if the table has another metadata
     /// file than the one that the commit was planned on.
     pub fn apply(self, table: Table) -> Result<Table> {
-        self.apply_to(table)
-            .map_err(Error::raised_before_commit_request)
+        self.apply_to(table).map_err(Error::with_commit_rejected)
     }
 
     fn apply_to(self, table: Table) -> Result<Table> {
@@ -2633,7 +2632,7 @@ mod tests {
             let error = commit.apply(t.table.clone()).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Commit(CommitErrorKind::Conflict));
             assert!(error.retryable());
-            assert!(error.is_before_commit_request());
+            assert!(error.is_commit_rejected());
         }
     }
 

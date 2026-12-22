@@ -186,7 +186,7 @@ pub struct Error {
     backtrace: Backtrace,
 
     retryable: bool,
-    before_commit_request: bool,
+    commit_rejected: bool,
 }
 
 impl Display for Error {
@@ -280,18 +280,22 @@ impl Error {
             backtrace: Backtrace::capture(),
 
             retryable: false,
-            before_commit_request: false,
+            commit_rejected: false,
         }
     }
 
-    /// Marks an error as raised before the catalog was asked to commit.
-    pub(crate) fn raised_before_commit_request(mut self) -> Self {
-        self.before_commit_request = true;
+    /// Marks the error as proof that the catalog did not apply the commit and never will.
+    ///
+    /// Only valid if the commit was sent at most once, because a client that resends a commit
+    /// after losing the response can get a conflict with its own commit.
+    pub fn with_commit_rejected(mut self) -> Self {
+        self.commit_rejected = true;
         self
     }
 
-    pub(crate) fn is_before_commit_request(&self) -> bool {
-        self.before_commit_request
+    /// Whether the error was marked with [`Self::with_commit_rejected`].
+    pub fn is_commit_rejected(&self) -> bool {
+        self.commit_rejected
     }
 
     /// Copies the error for another task that waits for the same result.

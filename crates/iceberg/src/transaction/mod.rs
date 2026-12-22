@@ -407,7 +407,7 @@ impl Transaction {
         let result = match catalog.update_table(table_commit).await {
             Ok(result) => result,
             Err(error) => {
-                if !error.is_before_commit_request() {
+                if !error.is_commit_rejected() {
                     self.pending_attempt = Some(Attempt {
                         base: self.table.clone(),
                         updates: existing_updates,

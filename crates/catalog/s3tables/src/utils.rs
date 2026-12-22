@@ -81,12 +81,18 @@ pub(crate) async fn create_sdk_config(
 /// error, may have been applied.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AttemptTracker {
+    attempts: Arc<AtomicUsize>,
     unrejected: Arc<AtomicUsize>,
 }
 
 impl AttemptTracker {
     pub(crate) fn all_rejected(&self) -> bool {
         self.unrejected.load(Ordering::SeqCst) == 0
+    }
+
+    /// Whether the request was sent once and rejected, so that no conflict can be with itself.
+    pub(crate) fn is_single_rejection(&self) -> bool {
+        self.all_rejected() && self.attempts.load(Ordering::SeqCst) == 1
     }
 }
 
@@ -101,6 +107,7 @@ impl Intercept for AttemptTracker {
         _runtime_components: &RuntimeComponents,
         _cfg: &mut ConfigBag,
     ) -> Result<(), BoxError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
         self.unrejected.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

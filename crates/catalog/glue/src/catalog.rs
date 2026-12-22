@@ -966,7 +966,7 @@ impl Catalog for GlueCatalog {
         {
             let error = e.into_service_error();
             if attempts.all_rejected() {
-                return Err(match error {
+                let error = match error {
                     UpdateTableError::EntityNotFoundException(_) => Error::new(
                         ErrorKind::TableNotFound,
                         format!("Table {table_ident} is not found"),
@@ -983,7 +983,12 @@ impl Catalog for GlueCatalog {
                         ),
                     ),
                 }
-                .with_source(anyhow!("aws sdk error: {error:?}")));
+                .with_source(anyhow!("aws sdk error: {error:?}"));
+                return Err(if attempts.is_single_rejection() {
+                    error.with_commit_rejected()
+                } else {
+                    error
+                });
             }
 
             // Glue may have applied an attempt it did not reject. The SDK's
@@ -1204,6 +1209,8 @@ mod tests {
                 (ErrorKind::Commit(CommitErrorKind::Conflict), true),
                 "{responses:?}"
             );
+            // With several attempts, the conflict can be with an applied one.
+            assert_eq!(error.is_commit_rejected(), responses.len() == 1);
         }
     }
 
