@@ -87,8 +87,9 @@ impl OverwriteAction {
     ///
     /// # Errors
     ///
-    /// The commit fails with [`crate::ErrorKind::DataInvalid`] for non-data files and for
-    /// paths that were not live in the snapshot that the transaction was created from.
+    /// The commit fails with [`crate::ErrorKind::DataInvalid`] for non-data files and unknown
+    /// paths, and with [`crate::CommitErrorKind::Conflict`] for files that were added or removed
+    /// after the snapshot that the transaction was created from.
     pub fn delete_data_files(mut self, data_files: impl IntoIterator<Item = DataFile>) -> Self {
         self.deleted_data_files.extend(data_files);
         self

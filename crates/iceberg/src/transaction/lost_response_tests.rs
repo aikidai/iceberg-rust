@@ -20,12 +20,14 @@ use std::sync::{Arc, Mutex};
 
 use crate::catalog::MockCatalog;
 use crate::memory::MemoryCatalog;
-use crate::spec::{FormatVersion, PrimitiveType, TableProperties, Transform, Type};
+use crate::spec::{
+    FormatVersion, MAIN_BRANCH, PrimitiveType, Snapshot, TableProperties, Transform, Type,
+};
 use crate::table::Table;
 use crate::test_utils::lakehouse::LocalTable;
 use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
 use crate::writer::base_writer::deletion_vector_writer::DeletionVectorWriter;
-use crate::{Catalog, CommitErrorKind, Error, ErrorKind, TableCommit, TableCreation};
+use crate::{Catalog, CommitErrorKind, Error, ErrorKind, TableCommit, TableCreation, TableUpdate};
 
 /// What happens after the catalog applied the first update and before it reports a failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -758,4 +760,95 @@ async fn test_landed_commit_is_not_ruled_out_if_the_retry_cannot_load_its_table(
             assert_eq!(updates.load(Ordering::SeqCst), 1);
         }
     }
+}
+
+/// A REST server checks nothing but the requirements.
+#[tokio::test]
+async fn test_requirements_alone_protect_against_a_replaced_table() {
+    for change in Change::WITH_SNAPSHOT
+        .into_iter()
+        .chain(Change::WITHOUT_SNAPSHOT)
+    {
+        let (mut t, tx, _) = change.prepare().await;
+        let catalog = t.racing_rest_catalog(|t| async move {
+            let ident = t.table.identifier();
+            t.catalog.drop_table(ident).await.unwrap();
+            let creation = TableCreation::builder()
+                .name(ident.name().to_string())
+                .schema(t.table.metadata().current_schema().as_ref().clone())
+                .partition_spec(t.table.metadata().default_partition_spec().as_ref().clone())
+                .build();
+            let namespace = ident.namespace();
+            t.catalog.create_table(namespace, creation).await.unwrap();
+        });
+        let err = tx.commit(&catalog).await.err().unwrap();
+        let replaced = ErrorKind::Commit(CommitErrorKind::TableReplaced);
+        assert_eq!(err.kind(), replaced, "{change:?}");
+        t.reload().await;
+        assert!(t.table.metadata().metadata_log().is_empty(), "{change:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_requirements_alone_protect_against_reused_field_ids() {
+    let mut t = LocalTable::new(FormatVersion::V2).await;
+    let base = t.table.metadata().current_schema_id();
+    let tx = Transaction::new(&t.table);
+    let tx = tx.update_schema().add_column(int_column("ours")).apply(tx);
+    let catalog = t.racing_rest_catalog(move |mut t| async move {
+        let tx = Transaction::new(&t.table);
+        let tx = tx
+            .update_schema()
+            .add_column(int_column("theirs"))
+            .apply(tx);
+        t.table = tx.unwrap().commit(t.catalog.as_ref()).await.unwrap();
+        t.update(vec![TableUpdate::SetCurrentSchema { schema_id: base }])
+            .await;
+    });
+    t.table = tx.unwrap().commit(&catalog).await.unwrap();
+    let field = |name| {
+        let mut schemas = t.table.metadata().schemas_iter();
+        schemas
+            .find_map(|schema| schema.field_id_by_name(name))
+            .unwrap()
+    };
+    assert_ne!(field("ours"), field("theirs"));
+}
+
+/// Tables accept a second snapshot with the same sequence number if it has no parent.
+#[tokio::test]
+async fn test_reused_sequence_number_does_not_rule_a_commit_out() {
+    let t = LocalTable::new(FormatVersion::V2).await;
+    let schema = t.table.metadata().current_schema().clone();
+    let files = t.write(schema, None, vec![t.batch(&[(1, "a")])]).await;
+    let tx = Transaction::new(&t.table);
+    let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+    let apply_and_undo = |mut t: LocalTable, refused| async move {
+        t.catalog.update_table(refused).await.unwrap();
+        t.reload().await;
+        let ours = t.table.metadata().current_snapshot().unwrap().clone();
+        let other = Snapshot::builder()
+            .with_snapshot_id(1)
+            .with_sequence_number(ours.sequence_number())
+            .with_timestamp_ms(ours.timestamp_ms())
+            .with_manifest_list(ours.manifest_list())
+            .with_summary(ours.summary().clone())
+            .build();
+        t.update(vec![
+            TableUpdate::RemoveSnapshotRef {
+                ref_name: MAIN_BRANCH.to_string(),
+            },
+            TableUpdate::RemoveSnapshots {
+                snapshot_ids: vec![ours.snapshot_id()],
+            },
+            TableUpdate::AddSnapshot { snapshot: other },
+        ])
+        .await;
+    };
+    let kind = CommitErrorKind::Conflict;
+    let (catalog, updates) = refuse_first(&t, kind, nothing, apply_and_undo);
+    let err = tx.commit(&catalog).await.err().unwrap();
+    let unknown = ErrorKind::Commit(CommitErrorKind::StateUnknown);
+    assert_eq!(err.kind(), unknown);
+    assert_eq!(updates.load(Ordering::SeqCst), 1);
 }

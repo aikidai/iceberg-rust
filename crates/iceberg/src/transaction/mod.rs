@@ -363,7 +363,9 @@ impl Transaction {
 
         let mut current_table = self.table.clone();
         let mut existing_updates: Vec<TableUpdate> = vec![];
-        let mut existing_requirements: Vec<TableRequirement> = vec![];
+        let mut existing_requirements = vec![TableRequirement::UuidMatch {
+            uuid: self.table.metadata().uuid(),
+        }];
         let mut requires_base_metadata = false;
         if let Some(spec) = &self.required_default_spec {
             // The id of a removed spec can be used again.
