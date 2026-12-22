@@ -63,6 +63,21 @@ impl LocalTable {
         format_version: FormatVersion,
         partition_spec: Option<UnboundPartitionSpec>,
     ) -> Self {
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "value", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .unwrap();
+        Self::with_schema(format_version, schema, partition_spec).await
+    }
+
+    pub(crate) async fn with_schema(
+        format_version: FormatVersion,
+        schema: Schema,
+        partition_spec: Option<UnboundPartitionSpec>,
+    ) -> Self {
         let dir = TempDir::new().unwrap();
         let warehouse = format!("file://{}", dir.path().display());
         let catalog = MemoryCatalogBuilder::default()
@@ -77,13 +92,6 @@ impl LocalTable {
         catalog
             .create_namespace(&namespace, HashMap::new())
             .await
-            .unwrap();
-        let schema = Schema::builder()
-            .with_fields([
-                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
-                NestedField::optional(2, "value", Type::Primitive(PrimitiveType::String)).into(),
-            ])
-            .build()
             .unwrap();
         let table = catalog
             .create_table(
@@ -163,8 +171,16 @@ impl LocalTable {
         partition: Option<Struct>,
         rows: &[(i32, &str)],
     ) -> DataFile {
+        self.append_batch(partition, self.batch(rows)).await
+    }
+
+    pub(crate) async fn append_batch(
+        &mut self,
+        partition: Option<Struct>,
+        batch: RecordBatch,
+    ) -> DataFile {
         let schema = self.table.metadata().current_schema().clone();
-        let mut files = self.write(schema, partition, vec![self.batch(rows)]).await;
+        let mut files = self.write(schema, partition, vec![batch]).await;
         assert_eq!(files.len(), 1);
         let tx = Transaction::new(&self.table);
         let tx = tx
