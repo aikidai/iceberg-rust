@@ -52,7 +52,7 @@ fn files_on_disk(t: &LocalTable) -> BTreeSet<String> {
             if path.is_dir() {
                 visit(&path, files);
             } else if !path.to_string_lossy().ends_with(".metadata.json") {
-                files.insert(format!("file://{}", path.display()));
+                files.insert(format!("file://{}", path.display()).replace('\\', "/"));
             }
         }
     }
@@ -85,11 +85,8 @@ async fn delete_listed(t: &mut LocalTable, expired: ExpiredSnapshots) -> BTreeSe
     assert_eq!(unique.len(), listed.len());
     let in_use = files_in_use(&t.table).await;
     assert!(unique.is_disjoint(&in_use));
-    let on_disk = files_on_disk(t);
-    assert_eq!(
-        unique.union(&in_use).cloned().collect::<BTreeSet<_>>(),
-        on_disk
-    );
+    let known = unique.union(&in_use).map(|path| path.replace('\\', "/"));
+    assert_eq!(known.collect::<BTreeSet<_>>(), files_on_disk(t));
     for path in &unique {
         t.table.file_io().delete(path).await.unwrap();
     }
