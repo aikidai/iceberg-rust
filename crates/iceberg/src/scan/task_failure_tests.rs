@@ -83,8 +83,10 @@ async fn test_panic_while_reading_a_manifest_fails_the_scan() {
     assert_eq!(within(read(&t.table)).await.unwrap(), 5);
     for content in [ManifestContentType::Data, ManifestContentType::Deletes] {
         for path in manifests(&t.table, content).await {
-            for _ in 0..20 {
-                assert_scan_fails(&faulty_table(&t.table, &path, Fault::Panic)).await;
+            // After 20 ms, the other manifests have been read.
+            for after_ms in [0, 0, 0, 0, 20, 20, 20] {
+                let fault = Fault::Panic { after_ms };
+                assert_scan_fails(&faulty_table(&t.table, &path, fault)).await;
             }
         }
     }
@@ -132,7 +134,7 @@ async fn test_panic_while_reading_a_delete_file_fails_the_read() {
         t.commit_deletes(vec![delete.clone()]).await;
         assert_eq!(within(read(&t.table)).await.unwrap(), 8);
         for _ in 0..20 {
-            let table = faulty_table(&t.table, delete.file_path(), Fault::Panic);
+            let table = faulty_table(&t.table, delete.file_path(), Fault::Panic { after_ms: 0 });
             assert!(within(read(&table)).await.is_err());
         }
     }

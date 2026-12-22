@@ -664,7 +664,7 @@ async fn test_landed_commit_that_was_rolled_back_is_not_applied_again() {
                 let context = format!("{change:?} {then:?} {kind:?}");
                 let (mut t, tx, _) = change.prepare().await;
                 let (catalog, updates) = lose_response(&t, then, kind);
-                let err = tx.commit(&catalog).await.err().expect(&context);
+                let err = tx.commit(&catalog).await.expect_err(&context);
                 let unknown = ErrorKind::Commit(CommitErrorKind::StateUnknown);
                 assert_eq!(err.kind(), unknown, "{context}");
                 assert_eq!(updates.load(Ordering::SeqCst), 1, "{context}");

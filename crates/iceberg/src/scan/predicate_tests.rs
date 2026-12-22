@@ -72,46 +72,41 @@ fn compare(op: PredicateOperator, column: &str, literal: Datum) -> Predicate {
 /// Every comparison with `literals` has to select the same rows from a column and from a copy of
 /// it in a wider type, where the literals are in range.
 async fn assert_same_as_wide_column(table: &Table, narrow: &str, wide: &str, literals: &[Datum]) {
-    let mut filters: Vec<Box<dyn Fn(&str) -> Predicate>> = vec![];
-    for literal in literals {
-        for op in [
-            LessThan,
-            LessThanOrEq,
-            GreaterThan,
-            GreaterThanOrEq,
-            Eq,
-            NotEq,
-        ] {
-            let literal = literal.clone();
-            filters.push(Box::new(move |column| compare(op, column, literal.clone())));
+    let on = |column: &str| {
+        let mut filters = vec![];
+        for literal in literals {
+            for op in [
+                LessThan,
+                LessThanOrEq,
+                GreaterThan,
+                GreaterThanOrEq,
+                Eq,
+                NotEq,
+            ] {
+                filters.push(compare(op, column, literal.clone()));
+            }
+            for other in literals {
+                let set = || [literal.clone(), other.clone()];
+                filters.push(Reference::new(column).is_in(set()));
+                filters.push(Reference::new(column).is_not_in(set()));
+            }
         }
-        for other in literals {
-            let set = [literal.clone(), other.clone()];
-            let same = set.clone();
-            filters.push(Box::new(move |column| {
-                Reference::new(column).is_in(set.clone())
-            }));
-            filters.push(Box::new(move |column| {
-                Reference::new(column).is_not_in(same.clone())
-            }));
-        }
-    }
-    for filter in filters {
-        for negated in [false, true] {
-            let [narrow, wide] = [narrow, wide].map(|column| {
-                let filter = filter(column);
-                if negated { !filter } else { filter }
-            });
-            let expected = matching(table, wide).await.unwrap();
-            let message = narrow.to_string();
-            assert_eq!(
-                matching(table, narrow).await.unwrap(),
-                expected,
-                "{message}"
-            );
-        }
+        let negated: Vec<_> = filters.iter().map(|filter| !filter.clone()).collect();
+        filters.into_iter().chain(negated)
+    };
+    for (narrow, wide) in on(narrow).zip(on(wide)) {
+        let message = narrow.to_string();
+        let expected = matching(table, wide).await.unwrap();
+        assert_eq!(
+            matching(table, narrow).await.unwrap(),
+            expected,
+            "{message}"
+        );
     }
 }
+
+/// The ID and the values of the narrow columns.
+type NumberRow = (i32, (Option<f32>, Option<i32>));
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_literals_out_of_the_range_of_a_column() {
@@ -144,7 +139,7 @@ async fn test_literals_out_of_the_range_of_a_column() {
         .as_ref()
         .try_into()
         .unwrap();
-    let batch = |rows: &[(i32, (Option<f32>, Option<i32>))]| {
+    let batch = |rows: &[NumberRow]| {
         let ids = rows.iter().map(|row| row.0);
         let floats = || rows.iter().map(|row| row.1.0);
         let ints = || rows.iter().map(|row| row.1.1);
@@ -244,6 +239,8 @@ fn nested_batch(schema: &ArrowSchema, ids: std::ops::Range<i32>) -> RecordBatch 
     RecordBatch::try_new(Arc::new(schema.clone()), columns.collect()).unwrap()
 }
 
+type Matches = Box<dyn Fn(i32) -> bool>;
+
 /// Checks null checks on every nested column of a table with the rows `ids`.
 async fn assert_null_checks(
     table: &Table,
@@ -256,7 +253,7 @@ async fn assert_null_checks(
     for name in NESTED {
         let null = || Reference::new(name).is_null();
         let not_null = || Reference::new(name).is_not_null();
-        let cases: Vec<(Predicate, Box<dyn Fn(i32) -> bool>)> = vec![
+        let cases: Vec<(Predicate, Matches)> = vec![
             (null(), Box::new(move |id| is_null(name, id))),
             (not_null(), Box::new(move |id| !is_null(name, id))),
             (!null(), Box::new(move |id| !is_null(name, id))),

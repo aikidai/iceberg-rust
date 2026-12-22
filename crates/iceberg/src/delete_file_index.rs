@@ -1464,7 +1464,9 @@ mod tests {
         let mut waiter = Box::pin(index.get_deletes_for_data_file(&data_file, Some(0)));
         assert!(futures::poll!(&mut waiter).is_pending());
         drop(builder);
-        assert_eq!(waiter.await.unwrap_err().kind(), ErrorKind::Unexpected);
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await;
+        let error = waited.expect("the waiter was not woken").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unexpected);
     }
 
     #[tokio::test]

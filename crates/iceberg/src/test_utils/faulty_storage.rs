@@ -16,6 +16,7 @@
 // under the License.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::stream::BoxStream;
@@ -30,7 +31,7 @@ use crate::table::Table;
 /// What reading a chosen file of a [`faulty_table`] does.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Fault {
-    Panic,
+    Panic { after_ms: u64 },
     Stall,
 }
 
@@ -60,7 +61,10 @@ impl FaultyStorage {
     async fn check(&self, path: &str) {
         if path == self.path {
             match self.fault {
-                Fault::Panic => panic!("injected panic while reading {path}"),
+                Fault::Panic { after_ms } => {
+                    tokio::time::sleep(Duration::from_millis(after_ms)).await;
+                    panic!("injected panic while reading {path}");
+                }
                 Fault::Stall => std::future::pending().await,
             }
         }
