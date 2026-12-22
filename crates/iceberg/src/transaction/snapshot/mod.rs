@@ -43,9 +43,9 @@ use crate::error::{Result, invalid_data};
 use crate::spec::{
     DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestEntry,
     ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter, ManifestWriterBuilder,
-    Operation, PartitionSpecRef, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention,
-    SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties, set_iceberg_version,
-    update_snapshot_summaries,
+    Operation, PartitionSpec, PartitionSpecRef, SchemaRef, Snapshot, SnapshotReference,
+    SnapshotRetention, SnapshotSummaryCollector, Struct, StructType, Summary, TableMetadata,
+    TableProperties, set_iceberg_version, update_snapshot_summaries,
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
@@ -279,6 +279,33 @@ impl AddedManifests {
     }
 }
 
+/// The schema to write entries of `spec` under: the current one or, if it lacks a source column
+/// of the spec, the newest one that has them all, so that partition values keep their type.
+fn schema_for_spec<'a>(metadata: &'a TableMetadata, spec: &PartitionSpec) -> &'a SchemaRef {
+    let current = metadata.current_schema();
+    let has_sources = |schema: &&SchemaRef| {
+        let mut fields = spec.fields().iter();
+        fields.all(|field| schema.field_by_id(field.source_id).is_some())
+    };
+    if has_sources(&current) {
+        return current;
+    }
+    metadata
+        .schemas_iter()
+        .filter(has_sources)
+        .max_by_key(|schema| schema.schema_id())
+        .unwrap_or(current)
+}
+
+/// The partition of `file` with the types of `partition_type`, to which they may have been promoted.
+fn partition_as(file: &DataFile, partition_type: &StructType) -> Result<Struct> {
+    let partition = file
+        .promoted_partition(partition_type, partition_type)
+        .unwrap_or_else(|_| file.partition().clone());
+    validate_partition_value(&partition, partition_type)?;
+    Ok(partition)
+}
+
 struct DataFileGroup<'a> {
     partition_spec: PartitionSpecRef,
     data_files: Vec<&'a DataFile>,
@@ -308,14 +335,13 @@ fn validated_added_files<'a>(
                     data_files[0].file_path()
                 )
             })?;
-            let partition_type = partition_spec.partition_type(metadata.current_schema())?;
+            let schema = schema_for_spec(metadata, partition_spec);
+            let partition_type = partition_spec.partition_type(schema)?;
             for data_file in &data_files {
-                validate_partition_value(data_file.partition(), &partition_type).map_err(
-                    |err| {
-                        err.with_context("file_path", data_file.file_path())
-                            .with_context("partition_spec_id", spec_id.to_string())
-                    },
-                )?;
+                partition_as(data_file, &partition_type).map_err(|err| {
+                    err.with_context("file_path", data_file.file_path())
+                        .with_context("partition_spec_id", spec_id.to_string())
+                })?;
             }
             Ok(DataFileGroup {
                 partition_spec: partition_spec.clone(),
@@ -342,21 +368,27 @@ pub(crate) async fn write_added_manifest<'a>(
     let partition_spec = metadata
         .partition_spec_by_id(partition_spec_id)
         .ok_or_else(|| invalid_data!("Unknown partition spec id {partition_spec_id}"))?;
+    let schema = schema_for_spec(metadata, partition_spec);
+    let partition_type = partition_spec.partition_type(schema)?;
 
     let mut writer = new_manifest_writer(
         table,
         path,
         snapshot_id,
         content,
-        metadata.current_schema().clone(),
+        schema.clone(),
         partition_spec.clone(),
     )?;
     let format_version = metadata.format_version();
     for file in files {
+        let file = DataFile {
+            partition: partition_as(file, &partition_type)?,
+            ..file.clone()
+        };
         let builder = ManifestEntry::builder()
             .status(ManifestStatus::Added)
             .sequence_number_opt(data_sequence_number)
-            .data_file(file.clone());
+            .data_file(file);
         let entry = if format_version == FormatVersion::V1 {
             builder.snapshot_id(snapshot_id).build()
         } else {

@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 
 use typed_builder::TypedBuilder;
 
+use super::conflicts::{PlannedSnapshot, conflict};
 use super::live_files::single_data_file;
 use super::{AttemptContext, new_manifest_writer};
 use crate::error::{Result, invalid_data};
@@ -117,6 +118,10 @@ pub(crate) struct ManifestFilterManager {
     /// same file; the action decides which it needs.
     #[builder(default)]
     fail_missing_delete_paths: bool,
+    /// The snapshot the action was planned against. A missing file is a conflict if another
+    /// snapshot is current by now, and invalid input otherwise.
+    #[builder(default)]
+    planned_snapshot: Option<PlannedSnapshot>,
     /// Also marks `Deleted` any deletion vector or position delete file that only has deletes
     /// for one of these data files. Not required to be found, unlike `files_to_remove`. Only
     /// meaningful on the delete filter.
@@ -245,10 +250,18 @@ impl ManifestFilterManager {
                 .collect();
             if !missing.is_empty() {
                 missing.sort_unstable();
-                return Err(invalid_data!(
+                let message = format!(
                     "Cannot remove files that are not live in the table: {}",
                     missing.join(", ")
-                ));
+                );
+                let planned = self.planned_snapshot;
+                return Err(
+                    if planned.is_some_and(|p| !p.is_current(ctx.table.metadata())) {
+                        conflict(message)
+                    } else {
+                        invalid_data!("{message}")
+                    },
+                );
             }
         }
 

@@ -342,3 +342,39 @@ async fn check_row_ids_after_upgrade(first_v3_commit_deletes: bool) {
     row_ids.dedup();
     assert_eq!(row_ids.len(), 5);
 }
+
+#[tokio::test]
+async fn test_retry_after_another_first_v3_commit_uses_its_row_ids() {
+    let mut t = LocalTable::new(FormatVersion::V2).await;
+    let a = t.append(&[(1, "a"), (2, "b")]).await;
+    let schema = t.table.metadata().current_schema().clone();
+    let mut files = Vec::new();
+    for rows in [&[(3, "c")][..], &[(4, "d"), (5, "e")]] {
+        files.extend(t.write(schema.clone(), None, vec![t.batch(rows)]).await);
+    }
+    replace(&mut t, vec![], files.clone()).await;
+    t.upgrade(FormatVersion::V3).await;
+
+    let new = t.write(schema, None, vec![t.batch(&[(6, "f")])]).await;
+    let tx = Transaction::new(&t.table);
+    let tx = tx.fast_append().add_data_files(new).apply(tx).unwrap();
+    let tx = tx
+        .overwrite()
+        .delete_data_files([files.remove(0)])
+        .apply(tx)
+        .unwrap();
+    // Without the first file, the carried-forward rows get lower row IDs.
+    let catalog = t.racing_catalog(|mut t| async move {
+        replace(&mut t, vec![a], vec![]).await;
+        assert_eq!(t.rows().await, vec![
+            row(3, "c", 0, 2),
+            row(4, "d", 1, 2),
+            row(5, "e", 2, 2),
+        ]);
+    });
+    t.table = tx.commit(&catalog).await.unwrap();
+    let rows = t.rows().await;
+    assert_eq!(rows[..2], [row(4, "d", 1, 2), row(5, "e", 2, 2)]);
+    assert_eq!(rows[2].0, 6);
+    assert!(rows[2].2 > Some(2));
+}

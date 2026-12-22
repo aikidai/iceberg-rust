@@ -27,6 +27,7 @@ use futures::TryStreamExt;
 use tempfile::TempDir;
 
 use crate::arrow::ArrowReaderOptions;
+use crate::catalog::MockCatalog;
 use crate::cow_rewrite::writer::write_replacement_batches;
 use crate::io::LocalFsStorageFactory;
 use crate::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalog, MemoryCatalogBuilder};
@@ -35,21 +36,22 @@ use crate::metadata_columns::{
 };
 use crate::spec::{
     DataContentType, DataFile, FormatVersion, ManifestContentType, ManifestEntryRef, NestedField,
-    PartitionKey, PrimitiveType, Schema, SchemaRef, Struct, TableProperties, Transform, Type,
-    UnboundPartitionField, UnboundPartitionSpec,
+    PartitionKey, PrimitiveType, Schema, SchemaRef, SnapshotReference, SnapshotRetention, Struct,
+    TableProperties, Transform, Type, UnboundPartitionField, UnboundPartitionSpec,
 };
 use crate::table::Table;
 use crate::transaction::{ApplyTransactionAction, Transaction};
 use crate::writer::base_writer::deletion_vector_writer::DeletionVectorWriter;
 use crate::writer::base_writer::position_delete_writer::position_delete_schema;
-use crate::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
+use crate::{Catalog, CatalogBuilder, NamespaceIdent, TableCommit, TableCreation, TableUpdate};
 
 /// `(id, value, _row_id, _last_updated_sequence_number)`.
 pub(crate) type LineageRow = (i32, String, Option<i64>, Option<i64>);
 
 /// A table with columns `id int, value string` and real Parquet files in a temp directory.
+#[derive(Clone)]
 pub(crate) struct LocalTable {
-    pub(crate) _dir: TempDir,
+    pub(crate) _dir: Arc<TempDir>,
     pub(crate) catalog: Arc<MemoryCatalog>,
     pub(crate) table: Table,
 }
@@ -110,7 +112,7 @@ impl LocalTable {
             .await
             .unwrap();
         Self {
-            _dir: dir,
+            _dir: Arc::new(dir),
             catalog: Arc::new(catalog),
             table,
         }
@@ -252,11 +254,71 @@ impl LocalTable {
         self.table = tx.commit(self.catalog.as_ref()).await.unwrap();
     }
 
+    /// Applies raw metadata updates, as another client could.
+    pub(crate) async fn update(&mut self, updates: Vec<TableUpdate>) {
+        let commit = TableCommit::builder()
+            .ident(self.table.identifier().clone())
+            .updates(updates)
+            .requirements(vec![])
+            .build();
+        self.catalog.update_table(commit).await.unwrap();
+        self.reload().await;
+    }
+
+    pub(crate) async fn reload(&mut self) {
+        let table = self.catalog.load_table(self.table.identifier()).await;
+        self.table = table.unwrap();
+    }
+
+    pub(crate) async fn set_ref(&mut self, name: &str, snapshot_id: i64, is_tag: bool) {
+        let retention = if is_tag {
+            SnapshotRetention::Tag {
+                max_ref_age_ms: None,
+            }
+        } else {
+            SnapshotRetention::branch(None, None, None)
+        };
+        let reference = SnapshotReference::new(snapshot_id, retention);
+        self.update(vec![TableUpdate::SetSnapshotRef {
+            ref_name: name.to_string(),
+            reference,
+        }])
+        .await;
+    }
+
+    /// A catalog that runs `change` between planning and applying the first commit it gets.
+    pub(crate) fn racing_catalog<F, Fut>(&self, change: F) -> MockCatalog
+    where
+        F: FnOnce(LocalTable) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let mut catalog = MockCatalog::new();
+        let inner = self.catalog.clone();
+        catalog.expect_load_table().returning_st(move |ident| {
+            let (inner, ident) = (inner.clone(), ident.clone());
+            Box::pin(async move { inner.load_table(&ident).await })
+        });
+        let t = self.clone();
+        let mut change = Some(change);
+        catalog.expect_update_table().returning_st(move |commit| {
+            let (mut t, change) = (t.clone(), change.take());
+            Box::pin(async move {
+                if let Some(change) = change {
+                    t.reload().await;
+                    change(t.clone()).await;
+                }
+                t.catalog.update_table(commit).await
+            })
+        });
+        catalog
+    }
+
+    /// Adds delete files without the checks that writers need.
     pub(crate) async fn commit_deletes(&mut self, delete_files: Vec<DataFile>) {
         let tx = Transaction::new(&self.table);
         let tx = tx
             .row_delta()
-            .add_delete_files(delete_files)
+            .add_unchecked_delete_files(delete_files)
             .apply(tx)
             .unwrap();
         self.table = tx.commit(self.catalog.as_ref()).await.unwrap();

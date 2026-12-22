@@ -30,7 +30,10 @@ use crate::transaction::{ActionCommit, TransactionAction};
 use crate::writer::base_writer::deletion_vector_writer::DeletionVectors;
 use crate::{Error, ErrorKind};
 
-/// Adds data files and row-level deletes in one snapshot.
+/// Adds data files and deletion vectors in one snapshot.
+///
+/// Position and equality delete files are not accepted, since nothing here checks that they still
+/// apply to the rows they were written for.
 ///
 /// The commit fails with [`crate::CommitErrorKind::Conflict`], without retrying, if a concurrent
 /// commit removed a data file that a deletion vector refers to, or deleted other rows of it.
@@ -76,8 +79,12 @@ impl RowDeltaAction {
         self
     }
 
-    /// Add equality delete files or, in format version 2, position delete files.
-    pub fn add_delete_files(mut self, delete_files: impl IntoIterator<Item = DataFile>) -> Self {
+    /// Adds delete files of any kind without the checks that a writer needs.
+    #[cfg(test)]
+    pub(crate) fn add_unchecked_delete_files(
+        mut self,
+        delete_files: impl IntoIterator<Item = DataFile>,
+    ) -> Self {
         self.added_delete_files.extend(delete_files);
         self
     }
@@ -146,6 +153,15 @@ impl RowDeltaAction {
         }
         Ok(())
     }
+
+    /// The older of the snapshots that the transaction and the deletion vectors were planned
+    /// against. Rows may have been read from either.
+    fn planned_snapshot(&self) -> PlannedSnapshot {
+        self.vectors_planned
+            .iter()
+            .copied()
+            .fold(self.planned, PlannedSnapshot::older)
+    }
 }
 
 #[async_trait]
@@ -170,12 +186,7 @@ impl TransactionAction for RowDeltaAction {
                 .added_delete_files(self.added_delete_files.clone())
                 .removed_delete_files(self.removed_delete_files.clone())
                 .fail_missing_delete_paths(true)
-                .planned_snapshot(
-                    self.vectors_planned
-                        .first()
-                        .copied()
-                        .unwrap_or(self.planned),
-                )
+                .planned_snapshot(self.planned_snapshot())
                 .build(),
         )
     }
@@ -187,6 +198,11 @@ impl TransactionAction for RowDeltaAction {
     ) -> Result<ActionCommit> {
         self.validate()?;
         validate_required_snapshot(table, self.required_snapshot)?;
+        if !self.vectors_planned.is_empty() {
+            for planned in self.vectors_planned.iter().chain([&self.planned]) {
+                planned.require_ancestor(table.metadata())?;
+            }
+        }
         validate_files_not_live(table, &self.added_data_files).await?;
         state.apply(table).await
     }

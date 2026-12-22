@@ -19,19 +19,23 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+use futures::TryStreamExt;
 
+use crate::arrow::ArrowReaderOptions;
+use crate::expr::Reference;
 use crate::metadata_columns::{
     RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER, schema_with_row_lineage,
 };
 use crate::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, Literal, ManifestContentType,
-    Operation, Struct,
+    NestedField, Operation, PrimitiveType, Schema, Struct, Transform, Type, UnboundPartitionField,
+    UnboundPartitionSpec,
 };
 use crate::table::Table;
 use crate::test_utils::lakehouse::LocalTable;
 use crate::transaction::{ApplyTransactionAction, RowDeltaAction, Transaction};
 use crate::writer::base_writer::deletion_vector_writer::{DeletionVectorWriter, DeletionVectors};
-use crate::{CommitErrorKind, Error, ErrorKind};
+use crate::{CommitErrorKind, Error, ErrorKind, TableUpdate};
 
 async fn vectors(table: &Table, deletes: &[(&str, &[u64])]) -> DeletionVectors {
     let mut writer = DeletionVectorWriter::new(table);
@@ -212,7 +216,9 @@ async fn test_format_version_2_refuses_vectors() {
 
     let mut vector = vector.delete_files()[0].clone();
     vector.referenced_data_file = Some(file.file_path().to_string());
-    let tx = row_delta(&t.table, |action| action.add_delete_files([vector]));
+    let tx = row_delta(&t.table, |action| {
+        action.add_unchecked_delete_files([vector])
+    });
     assert_invalid(tx.commit(t.catalog.as_ref()).await, "format version 2");
 }
 
@@ -242,9 +248,11 @@ async fn test_vector_must_match_its_data_file() {
         .delete_files()[0]
         .clone();
     let commit = async |vectors: Vec<DataFile>| {
-        row_delta(&t.table, |action| action.add_delete_files(vectors))
-            .commit(t.catalog.as_ref())
-            .await
+        row_delta(&t.table, |action| {
+            action.add_unchecked_delete_files(vectors)
+        })
+        .commit(t.catalog.as_ref())
+        .await
     };
 
     let too_many = DataFile {
@@ -275,7 +283,7 @@ async fn test_vector_must_replace_the_existing_one() {
     t.delete(&[(file.file_path(), &[0])]).await;
     let second = vectors(&t.table, &[(file.file_path(), &[1])]).await;
     let tx = row_delta(&t.table, |action| {
-        action.add_delete_files(second.delete_files().to_vec())
+        action.add_unchecked_delete_files(second.delete_files().to_vec())
     });
     assert_invalid(tx.commit(t.catalog.as_ref()).await, "does not replace");
 }
@@ -438,4 +446,199 @@ async fn test_overwrite_ignores_new_deletes_in_other_partitions() {
     assert_eq!(same.content_type(), DataContentType::EqualityDeletes);
     t.commit_deletes(vec![same]).await;
     assert_conflict(stale.commit(t.catalog.as_ref()).await);
+}
+
+fn int_partition(id: i32) -> Option<Struct> {
+    Some(Struct::from_iter([Some(Literal::int(id))]))
+}
+
+#[tokio::test]
+async fn test_vectors_written_for_a_newer_snapshot_than_the_transaction_conflict() {
+    let mut t = LocalTable::new(FormatVersion::V3).await;
+    let a = t.append(&[(1, "a"), (2, "b")]).await;
+    let schema = t.table.metadata().current_schema().clone();
+    let updated = t
+        .write(schema, None, vec![t.batch(&[(1, "x"), (2, "y")])])
+        .await;
+    let tx = Transaction::new(&t.table);
+
+    t.delete(&[(a.file_path(), &[0])]).await;
+    let vectors = vectors(&t.table, &[(a.file_path(), &[0, 1])]).await;
+    let stale = tx
+        .row_delta()
+        .add_data_files(updated)
+        .add_deletion_vectors(vectors)
+        .apply(tx)
+        .unwrap();
+    assert_conflict(stale.commit(t.catalog.as_ref()).await);
+    t.reload().await;
+    assert_eq!(t.ids().await, vec![2]);
+}
+
+#[tokio::test]
+async fn test_vectors_of_one_commit_must_be_written_for_one_snapshot() {
+    let mut t = LocalTable::new(FormatVersion::V3).await;
+    let a = t.append(&[(1, "a"), (2, "b")]).await;
+    let first = vectors(&t.table, &[(a.file_path(), &[0])]).await;
+    let b = t.append(&[(3, "c")]).await;
+    let second = vectors(&t.table, &[(b.file_path(), &[0])]).await;
+    let tx = row_delta(&t.table, |action| {
+        action
+            .add_deletion_vectors(first)
+            .add_deletion_vectors(second)
+    });
+    assert_invalid(tx.commit(t.catalog.as_ref()).await, "same snapshot");
+}
+
+#[tokio::test]
+async fn test_commit_conflicts_if_its_planned_snapshot_left_the_history() {
+    for with_vector in [false, true] {
+        let mut t = LocalTable::new(FormatVersion::V3).await;
+        let a = t.append(&[(1, "a"), (2, "b")]).await;
+        let kept = t.table.metadata().current_snapshot_id().unwrap();
+        t.append(&[(3, "c")]).await;
+        let stale = if with_vector {
+            let vectors = vectors(&t.table, &[(a.file_path(), &[0])]).await;
+            row_delta(&t.table, |action| action.add_deletion_vectors(vectors))
+        } else {
+            overwrite(&t.table, &a, vec![])
+        };
+        t.set_ref("main", kept, false).await;
+        t.append(&[(4, "d")]).await;
+        assert_conflict(stale.commit(t.catalog.as_ref()).await);
+    }
+}
+
+#[tokio::test]
+async fn test_unpartitioned_equality_delete_conflicts_with_a_partitioned_overwrite() {
+    let mut t = LocalTable::new(FormatVersion::V3).await;
+    t.append(&[(9, "z")]).await;
+    let global = t.equality_deletes(None, &[1]).await;
+    let tx = Transaction::new(&t.table);
+    let tx = tx
+        .update_partition_spec()
+        .add_field("id", "id", Transform::Identity)
+        .apply(tx)
+        .unwrap();
+    t.table = tx.commit(t.catalog.as_ref()).await.unwrap();
+    let a = t.append_in(int_partition(1), &[(1, "a")]).await;
+    let schema = t.table.metadata().current_schema().clone();
+    let new = t
+        .write(schema, int_partition(1), vec![t.batch(&[(1, "x")])])
+        .await;
+    let stale = overwrite(&t.table, &a, new);
+    t.commit_deletes(vec![global]).await;
+    assert_eq!(t.ids().await, vec![9]);
+    assert_conflict(stale.commit(t.catalog.as_ref()).await);
+}
+
+#[tokio::test]
+async fn test_vector_must_have_the_partition_of_its_data_file() {
+    let mut t = LocalTable::with_spec(FormatVersion::V3, Some(LocalTable::by_id())).await;
+    let a = t.append_in(int_partition(1), &[(1, "a")]).await;
+    let vector = DataFile {
+        partition: int_partition(2).unwrap(),
+        ..vectors(&t.table, &[(a.file_path(), &[0])])
+            .await
+            .delete_files()[0]
+            .clone()
+    };
+    let tx = row_delta(&t.table, |action| {
+        action.add_unchecked_delete_files([vector])
+    });
+    assert_invalid(
+        tx.commit(t.catalog.as_ref()).await,
+        "partition of its data file",
+    );
+}
+
+#[tokio::test]
+async fn test_partitions_match_after_the_source_column_was_promoted() {
+    let mut t = LocalTable::with_spec(FormatVersion::V3, Some(LocalTable::by_id())).await;
+    let a = t.append_in(int_partition(1), &[(1, "a"), (1, "b")]).await;
+    let schema = Schema::builder()
+        .with_fields([
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, "value", Type::Primitive(PrimitiveType::String)).into(),
+        ])
+        .build()
+        .unwrap();
+    t.update(vec![
+        TableUpdate::AddSchema { schema },
+        TableUpdate::SetCurrentSchema { schema_id: -1 },
+    ])
+    .await;
+
+    for position in [0, 1] {
+        t.delete(&[(a.file_path(), &[position])]).await;
+        let live = live_deletes(&t).await;
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].record_count(), position + 1);
+        let deleted = Reference::new("value").is_not_null();
+        let scan = t.table.scan().with_filter(deleted).build().unwrap();
+        let batches = scan.to_arrow(ArrowReaderOptions::default()).await.unwrap();
+        let batches: Vec<RecordBatch> = batches.try_collect().await.unwrap();
+        let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(rows as u64, 1 - position);
+    }
+
+    let long_partition = Some(Struct::from_iter([Some(Literal::long(1))]));
+    let deletes = t.equality_deletes(long_partition, &[1]).await;
+    let new = DataFile {
+        file_path: format!("{}-new", a.file_path()),
+        partition: Struct::from_iter([Some(Literal::long(1))]),
+        ..a.clone()
+    };
+    let stale = overwrite(&t.table, &a, vec![new]);
+    t.commit_deletes(vec![deletes]).await;
+    assert_conflict(stale.commit(t.catalog.as_ref()).await);
+}
+
+#[tokio::test]
+async fn test_vectors_apply_to_files_whose_partition_column_was_dropped() {
+    let field = UnboundPartitionField::builder()
+        .source_ids(vec![2])
+        .name("value")
+        .transform(Transform::Identity)
+        .build()
+        .unwrap();
+    let spec = UnboundPartitionSpec::builder()
+        .add_partition_field(field)
+        .unwrap()
+        .build();
+    let mut t = LocalTable::with_spec(FormatVersion::V3, Some(spec)).await;
+    let partition = |value: &str| Some(Struct::from_iter([Some(Literal::string(value))]));
+    let a = t.append_in(partition("a"), &[(1, "a"), (2, "a")]).await;
+    let b = t.append_in(partition("b"), &[(3, "b")]).await;
+    let tx = Transaction::new(&t.table);
+    let tx = tx
+        .update_partition_spec()
+        .remove_field("value")
+        .apply(tx)
+        .unwrap();
+    let tx = tx.update_schema().delete_column("value").apply(tx).unwrap();
+    t.table = tx.commit(t.catalog.as_ref()).await.unwrap();
+
+    for (path, position) in [(a.file_path(), 0), (b.file_path(), 0), (a.file_path(), 1)] {
+        let before = count_ids(&t).await;
+        t.delete(&[(path, &[position])]).await;
+        assert_eq!(count_ids(&t).await, before - 1);
+    }
+    let live = live_deletes(&t).await;
+    assert_eq!(live.len(), 2);
+    for vector in live {
+        let data = if vector.referenced_data_file().as_deref() == Some(a.file_path()) {
+            &a
+        } else {
+            &b
+        };
+        assert_eq!(vector.partition(), data.partition());
+    }
+}
+
+async fn count_ids(t: &LocalTable) -> usize {
+    let scan = t.table.scan().select(["id"]).build().unwrap();
+    let batches = scan.to_arrow(ArrowReaderOptions::default()).await.unwrap();
+    let batches: Vec<RecordBatch> = batches.try_collect().await.unwrap();
+    batches.iter().map(|batch| batch.num_rows()).sum()
 }

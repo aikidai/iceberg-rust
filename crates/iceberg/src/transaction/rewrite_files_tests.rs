@@ -148,9 +148,8 @@ async fn test_concurrent_changes_to_rewritten_files_conflict() {
                 t.delete(&[(a.file_path(), &[0])]).await;
             }
             let ids = t.ids().await;
-            let result = tx.commit(t.catalog.as_ref()).await;
-            assert!(!result.err().unwrap().retryable());
-            t.table = t.catalog.load_table(t.table.identifier()).await.unwrap();
+            assert_conflict(&t, tx).await;
+            t.reload().await;
             assert_eq!(t.ids().await, ids);
         }
     }
@@ -165,8 +164,8 @@ async fn test_two_rewrites_of_the_same_file_do_not_duplicate_rows() {
     let first = rewrite(&t.table, std::slice::from_ref(&a), first);
     let second = rewrite(&t.table, &[a], second);
     commit(&mut t, first).await;
-    assert!(second.commit(t.catalog.as_ref()).await.is_err());
-    t.table = t.catalog.load_table(t.table.identifier()).await.unwrap();
+    assert_conflict(&t, second).await;
+    t.reload().await;
     assert_eq!(t.ids().await, vec![1, 2]);
 }
 

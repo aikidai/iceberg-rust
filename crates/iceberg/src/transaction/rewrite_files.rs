@@ -41,7 +41,11 @@ use crate::{Error, ErrorKind};
 /// `_row_id` and `_last_updated_sequence_number`, as the rows get new row IDs otherwise.
 ///
 /// The commit fails with [`crate::CommitErrorKind::Conflict`], without retrying, if rows of a
-/// removed file were deleted after that snapshot.
+/// removed file were deleted, or the file itself was removed, after that snapshot.
+///
+/// Two rewrites in the first transaction after an upgrade to format version 3 also conflict: the
+/// first one gives the table's rows their row IDs, which the files of the second one lack. Commit
+/// them one after the other, or use one action for both.
 #[derive(Clone)]
 pub struct RewriteFilesAction {
     commit_uuid: Option<Uuid>,

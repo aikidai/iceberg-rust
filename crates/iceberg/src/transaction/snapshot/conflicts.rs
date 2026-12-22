@@ -52,12 +52,20 @@ impl PlannedSnapshot {
         self.sequence_number
     }
 
+    pub(crate) fn older(self, other: Self) -> Self {
+        if other.sequence_number < self.sequence_number {
+            other
+        } else {
+            self
+        }
+    }
+
     pub(crate) fn is_current(&self, metadata: &TableMetadata) -> bool {
         self.id == metadata.current_snapshot_id()
     }
 
     /// Fails unless the table's history since this snapshot is known.
-    fn require_ancestor(&self, metadata: &TableMetadata) -> Result<()> {
+    pub(crate) fn require_ancestor(&self, metadata: &TableMetadata) -> Result<()> {
         let mut ancestor = metadata.current_snapshot().cloned();
         while let Some(snapshot) = &ancestor {
             if self.id == Some(snapshot.snapshot_id()) {

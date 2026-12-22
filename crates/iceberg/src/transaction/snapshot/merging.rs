@@ -196,11 +196,13 @@ impl MergingSnapshotProducer {
                 .content(ManifestContentType::Data)
                 .files_to_remove(intent.removed_data_files())
                 .fail_missing_delete_paths(intent.fail_missing_delete_paths())
+                .planned_snapshot(intent.planned_snapshot)
                 .build(),
             delete_filter: ManifestFilterManager::builder()
                 .content(ManifestContentType::Deletes)
                 .files_to_remove(intent.removed_delete_files())
                 .fail_missing_delete_paths(intent.fail_missing_delete_paths())
+                .planned_snapshot(intent.planned_snapshot)
                 .dangling_deletes_for(intent.removed_data_files())
                 .build(),
             intent,
