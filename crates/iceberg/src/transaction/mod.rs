@@ -54,7 +54,10 @@ mod action;
 
 pub use action::*;
 mod append;
+mod commit_outcome;
 mod expire_snapshots;
+#[cfg(test)]
+mod lost_response_tests;
 mod overwrite;
 mod row_delta;
 #[cfg(test)]
@@ -233,6 +236,11 @@ impl Transaction {
     ///
     /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
     /// (`Table::readonly()`), even when the transaction has no actions.
+    ///
+    /// If the catalog reports a failure although it applied the commit, this returns the
+    /// committed table. If that cannot be determined, the error has the kind
+    /// [`CommitErrorKind::StateUnknown`](crate::CommitErrorKind::StateUnknown), and the files
+    /// written for the commit must not be deleted.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
         if self.table.readonly() {
             return Err(Error::new(
@@ -325,11 +333,22 @@ impl Transaction {
 
         let table_commit = TableCommit::builder()
             .ident(self.table.identifier().to_owned())
-            .updates(existing_updates)
+            .updates(existing_updates.clone())
             .requirements(existing_requirements)
             .build();
 
-        let result = catalog.update_table(table_commit).await?;
+        let result = match catalog.update_table(table_commit).await {
+            Ok(result) => result,
+            Err(error) => {
+                return commit_outcome::resolve_failed_commit(
+                    catalog,
+                    &self.table,
+                    &existing_updates,
+                    error,
+                )
+                .await;
+            }
+        };
         Ok(self
             .table
             .clone()
