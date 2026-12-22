@@ -59,6 +59,9 @@ mod expire_snapshots;
 #[cfg(test)]
 mod lost_response_tests;
 mod overwrite;
+mod rewrite_files;
+#[cfg(test)]
+mod rewrite_files_tests;
 mod row_delta;
 #[cfg(test)]
 mod row_delta_tests;
@@ -87,6 +90,7 @@ use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
 pub use crate::transaction::overwrite::OverwriteAction;
+pub use crate::transaction::rewrite_files::RewriteFilesAction;
 pub use crate::transaction::row_delta::RowDeltaAction;
 use crate::transaction::snapshot::conflicts::PlannedSnapshot;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
@@ -214,6 +218,11 @@ impl Transaction {
     /// Creates an action that adds data files and row-level deletes.
     pub fn row_delta(&self) -> RowDeltaAction {
         RowDeltaAction::new(PlannedSnapshot::current(&self.table))
+    }
+
+    /// Creates an action that replaces data files with others that hold the same rows.
+    pub fn rewrite_files(&self) -> RewriteFilesAction {
+        RewriteFilesAction::new(PlannedSnapshot::current(&self.table))
     }
 
     /// Creates an action that changes the default partition spec.
