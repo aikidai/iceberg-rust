@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use futures::channel::mpsc::Sender;
+use futures::channel::mpsc::{Receiver, Sender, channel};
 use futures::{SinkExt, TryFutureExt};
 
 use crate::delete_file_index::DeleteFileIndex;
@@ -327,27 +327,33 @@ impl PlanContext {
         Ok(partition_filter)
     }
 
+    /// Also returns the receivers of the data manifests' entries, in manifest list order.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn build_manifest_file_contexts(
         &self,
         manifest_list: Arc<ManifestList>,
-        tx_data: Sender<ManifestEntryContext>,
+        data_channel_size: usize,
         delete_file_idx: DeleteFileIndex,
         delete_file_tx: Sender<ManifestEntryContext>,
-    ) -> Result<Box<impl Iterator<Item = Result<ManifestFileContext>> + 'static>> {
+    ) -> Result<(
+        Vec<ManifestFileContext>,
+        Vec<Receiver<ManifestEntryContext>>,
+    )> {
         let mut manifest_files = manifest_list.entries().iter().collect::<Vec<_>>();
         // Sort manifest files to process delete manifests first.
         // This avoids a deadlock where the producer blocks on sending data manifest entries
-        // (because the data channel is full) while the delete manifest consumer is waiting
+        // (because a data channel is full) while the delete manifest consumer is waiting
         // for delete manifest entries (which haven't been produced yet).
         // By processing delete manifests first, we ensure the delete consumer can finish,
-        // which then allows the data consumer to start draining the data channel.
+        // which then allows the data consumer to start draining the data channels.
+        // It drains them one after the other, so the manifests have to be started in this order.
         manifest_files.sort_by_key(|m| match m.content {
             ManifestContentType::Deletes => 0,
             ManifestContentType::Data => 1,
         });
 
-        // TODO: Ideally we could ditch this intermediate Vec as we return an iterator.
         let mut filtered_mfcs = vec![];
+        let mut data_receivers = vec![];
         for manifest_file in manifest_files {
             let is_delete = manifest_file.content == ManifestContentType::Deletes;
             let has_live_files =
@@ -355,12 +361,6 @@ impl PlanContext {
             if is_delete && !has_live_files {
                 continue;
             }
-            let tx = if is_delete {
-                delete_file_tx.clone()
-            } else {
-                tx_data.clone()
-            };
-
             let partition_bound_predicate = if self.predicate.is_some() {
                 let partition_bound_predicate = self.get_partition_filter(manifest_file)?;
 
@@ -385,6 +385,13 @@ impl PlanContext {
             if !has_live_files {
                 continue;
             }
+            let tx = if is_delete {
+                delete_file_tx.clone()
+            } else {
+                let (tx, rx) = channel(data_channel_size);
+                data_receivers.push(rx);
+                tx
+            };
             let mfc = self.create_manifest_file_context(
                 manifest_file,
                 partition_bound_predicate,
@@ -392,10 +399,10 @@ impl PlanContext {
                 delete_file_idx.clone(),
             );
 
-            filtered_mfcs.push(Ok(mfc));
+            filtered_mfcs.push(mfc);
         }
 
-        Ok(Box::new(filtered_mfcs.into_iter()))
+        Ok((filtered_mfcs, data_receivers))
     }
 
     fn create_manifest_file_context(

@@ -512,6 +512,8 @@ pub struct TableScan {
 
 impl TableScan {
     /// Returns a stream of [`FileScanTask`]s.
+    ///
+    /// They are in the order of the manifest list, and in the order of the entries of a manifest.
     pub async fn plan_files(&self) -> Result<FileScanTaskStream> {
         self.plan_data_files(|ctx| ctx.into_file_scan_task()).await
     }
@@ -540,13 +542,11 @@ impl TableScan {
         let concurrency_limit_manifest_entries = self.concurrency_limit_manifest_entries;
 
         // used to stream ManifestEntryContexts between stages of the file plan operation
-        let (manifest_entry_data_ctx_tx, manifest_entry_data_ctx_rx) =
-            channel(concurrency_limit_manifest_files);
         let (manifest_entry_delete_ctx_tx, manifest_entry_delete_ctx_rx) =
             channel(concurrency_limit_manifest_files);
 
         // used to stream the planned data file results back to the caller
-        let (planned_file_tx, planned_file_rx) = channel(concurrency_limit_manifest_entries);
+        let (mut planned_file_tx, planned_file_rx) = channel(concurrency_limit_manifest_entries);
 
         let (delete_file_idx, delete_file_tx) =
             DeleteFileIndex::new(self.runtime.clone(), plan_context.ignore_delete_file_sizes);
@@ -556,22 +556,21 @@ impl TableScan {
         // get the [`ManifestFile`]s from the [`ManifestList`], filtering out any
         // whose partitions cannot match this
         // scan's filter
-        let manifest_file_contexts = plan_context.build_manifest_file_contexts(
+        let (manifest_file_contexts, data_entries) = plan_context.build_manifest_file_contexts(
             manifest_list,
-            manifest_entry_data_ctx_tx,
+            concurrency_limit_manifest_files,
             delete_file_idx.clone(),
             manifest_entry_delete_ctx_tx,
         )?;
 
         let mut channel_for_manifest_error = planned_file_tx.clone();
-        let mut channel_for_data_manifest_entry_error = planned_file_tx.clone();
         let mut channel_for_delete_manifest_entry_error = planned_file_tx.clone();
 
         let rt = self.runtime.clone();
 
         // Concurrently load all [`Manifest`]s and stream their [`ManifestEntry`]s
         rt.io().spawn(async move {
-            let result = futures::stream::iter(manifest_file_contexts)
+            let result = futures::stream::iter(manifest_file_contexts.into_iter().map(Ok))
                 .try_for_each_concurrent(concurrency_limit_manifest_files, |ctx| async move {
                     ctx.fetch_manifest_and_stream_manifest_entries().await
                 })
@@ -617,35 +616,25 @@ impl TableScan {
             });
         }
 
-        // Process the data file [`ManifestEntry`] stream in parallel
+        // Process the data file [`ManifestEntry`]s in parallel, and return the results in order
         {
             let rt_inner = rt.clone();
             rt.cpu().spawn(async move {
-                let result = manifest_entry_data_ctx_rx
-                    .map(|me_ctx| Ok((me_ctx, planned_file_tx.clone())))
-                    .try_for_each_concurrent(
-                        concurrency_limit_manifest_entries,
-                        |(manifest_entry_context, tx)| {
-                            let rt_inner = rt_inner.clone();
-                            async move {
-                                rt_inner
-                                    .cpu()
-                                    .spawn(async move {
-                                        Self::process_data_manifest_entry(
-                                            manifest_entry_context,
-                                            tx,
-                                            build_result,
-                                        )
-                                        .await
-                                    })
-                                    .await?
-                            }
-                        },
-                    )
-                    .await;
-
-                if let Err(error) = result {
-                    let _ = channel_for_data_manifest_entry_error.send(Err(error)).await;
+                let mut planned_files = futures::stream::iter(data_entries)
+                    .flatten()
+                    .map(|entry| {
+                        let planned = Self::process_data_manifest_entry(entry, build_result);
+                        rt_inner.cpu().spawn(planned).abort_on_drop()
+                    })
+                    .buffered(concurrency_limit_manifest_entries.max(1));
+                while let Some(planned) = planned_files.next().await {
+                    let planned = planned.and_then(|planned| planned).transpose();
+                    if let Some(planned) = planned {
+                        let failed = planned.is_err();
+                        if planned_file_tx.send(planned).await.is_err() || failed {
+                            break;
+                        }
+                    }
                 }
             });
         }
@@ -708,9 +697,8 @@ impl TableScan {
 
     async fn process_data_manifest_entry<T, F, Fut>(
         manifest_entry_context: ManifestEntryContext,
-        mut planned_file_tx: Sender<Result<T>>,
         build_result: F,
-    ) -> Result<()>
+    ) -> Result<Option<T>>
     where
         F: Fn(ManifestEntryContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
@@ -740,7 +728,7 @@ impl TableScan {
             // skip any data file whose partition data indicates that it can't contain
             // any data that matches this scan's filter
             if !expression_evaluator.eval(manifest_entry_context.manifest_entry.data_file())? {
-                return Ok(());
+                return Ok(None);
             }
 
             // skip any data file whose metrics don't match this scan's filter
@@ -749,18 +737,11 @@ impl TableScan {
                 manifest_entry_context.manifest_entry.data_file(),
                 false,
             )? {
-                return Ok(());
+                return Ok(None);
             }
         }
 
-        // congratulations! the manifest entry has made its way through the
-        // entire plan without getting filtered out. Build the planned file before
-        // sending so delete-file lookup preserves the original scan timing.
-        planned_file_tx
-            .send(Ok(build_result(manifest_entry_context).await?))
-            .await?;
-
-        Ok(())
+        build_result(manifest_entry_context).await.map(Some)
     }
 
     async fn process_delete_manifest_entry(
@@ -849,6 +830,7 @@ mod tests {
         Transform, Type, UnboundPartitionSpec,
     };
     use crate::table::Table;
+    use crate::test_utils::lakehouse::LocalTable;
     use crate::test_utils::scan::{
         ROWS_PER_FIXTURE_FILE, TableTestFixture, assert_last_updated_seq_all,
     };
@@ -5091,6 +5073,47 @@ mod tests {
                     actual, expected,
                     "status={status:?}, added={added:?}, existing={existing:?}, cow={cow}"
                 );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_plan_files_keeps_the_order_of_manifests_and_entries() {
+        let mut t = LocalTable::new(FormatVersion::V2).await;
+        let mut expected = Vec::new();
+        for commit in 0..20 {
+            let files: Vec<_> = (0..(commit * 7) % 23 + 1)
+                .map(|n| {
+                    DataFileBuilder::default()
+                        .content(DataContentType::Data)
+                        .file_path(format!("{commit}/{}", (n * 5) % 24))
+                        .file_format(DataFileFormat::Parquet)
+                        .file_size_in_bytes(1)
+                        .record_count(1)
+                        .partition(Struct::empty())
+                        .build()
+                        .unwrap()
+                })
+                .collect();
+            let paths = files.iter().map(|file| file.file_path().to_string());
+            expected.splice(0..0, paths);
+            let tx = Transaction::new(&t.table);
+            let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+            t.table = tx.commit(t.catalog.as_ref()).await.unwrap();
+            if commit % 5 == 0 {
+                let delete = t.equality_deletes(None, &[1]).await;
+                t.commit_deletes(vec![delete]).await;
+            }
+        }
+        for limit in [0, 1, 2, 16] {
+            let scan = t.table.scan().with_concurrency_limit(limit);
+            let scan = scan.with_filter(Reference::new("id").is_not_null());
+            let scan = scan.build().unwrap();
+            for _ in 0..5 {
+                let tasks = scan.plan_files().await.unwrap();
+                let tasks: Vec<FileScanTask> = tasks.try_collect().await.unwrap();
+                let paths: Vec<_> = tasks.iter().map(|task| task.data_file_path()).collect();
+                assert_eq!(paths, expected, "limit {limit}");
             }
         }
     }
