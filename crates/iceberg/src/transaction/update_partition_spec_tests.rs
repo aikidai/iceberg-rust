@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::spec::{FormatVersion, Transform};
+use crate::spec::{FormatVersion, Literal, Struct, Transform};
 use crate::table::Table;
 use crate::test_utils::lakehouse::LocalTable;
 use crate::transaction::{ApplyTransactionAction, Transaction, UpdatePartitionSpecAction};
@@ -130,6 +130,21 @@ async fn test_format_version_1_keeps_removed_fields_as_void() {
         field(1002, "p", Transform::Bucket(4)),
     ]);
     assert!(update(&mut t, |a| a.remove_field("p_1000")).await.is_err());
+
+    // The identity field has an equivalent, but the current spec keeps its ID as void.
+    update(&mut t, |a| a.add_field("q", "id", Transform::Identity))
+        .await
+        .unwrap();
+    assert_eq!(spec(&t.table)[3], field(1003, "q", Transform::Identity));
+
+    // Manifests of a spec with several void fields of one column can be read.
+    update(&mut t, |a| a.remove_field("p").remove_field("q"))
+        .await
+        .unwrap();
+    let value = Some(Literal::string("a"));
+    let partition = Struct::from_iter([None, value, None, None]);
+    t.append_in(Some(partition), &[(1, "a")]).await;
+    assert_eq!(t.ids().await, vec![1]);
 }
 
 #[tokio::test]
@@ -195,10 +210,9 @@ async fn test_concurrent_updates_are_both_applied() {
     update(&mut t, |a| a.add_field("id", "id", Transform::Identity))
         .await
         .unwrap();
-    t.append_in(
-        Some([Some(crate::spec::Literal::int(1))].into_iter().collect()),
-        &[(1, "a")],
-    )
+    t.append_in(Some([Some(Literal::int(1))].into_iter().collect()), &[(
+        1, "a",
+    )])
     .await;
     t.table = stale.commit(t.catalog.as_ref()).await.unwrap();
     assert_eq!(spec(&t.table), vec![
