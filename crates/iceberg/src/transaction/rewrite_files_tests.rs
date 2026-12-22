@@ -416,6 +416,43 @@ fn replace(tx: Transaction, is_rewrite: bool, old: &[DataFile], new: &[DataFile]
     tx.unwrap()
 }
 
+/// The rewritten rows would keep the sequence number of the planned snapshot, which is lower than
+/// that of the snapshot that added them.
+fn assert_refused(result: crate::Result<Table>, context: &str) {
+    let err = result.err().unwrap();
+    assert_eq!(
+        err.kind(),
+        ErrorKind::FeatureUnsupported,
+        "{context}: {err}"
+    );
+    assert!(!err.retryable());
+}
+
+#[tokio::test]
+async fn test_rewrite_drops_an_added_file_without_live_rows() {
+    let mut t = LocalTable::new(FormatVersion::V3).await;
+    t.append(&[(1, "a")]).await;
+    let added = write(&t, &[(2, "b")]).await;
+    let tx = Transaction::new(&t.table);
+    let tx = tx.fast_append().add_data_files(added.clone()).apply(tx);
+    commit(&mut t, replace(tx.unwrap(), true, &added, &[])).await;
+    assert_eq!(t.ids().await, vec![1]);
+}
+
+/// The files of a rewrite have the sequence number of the planned snapshot, so rewriting them
+/// again in the same transaction does not change their rows' lineage.
+#[tokio::test]
+async fn test_transaction_rewrites_files_twice() {
+    let mut t = LocalTable::new(FormatVersion::V3).await;
+    let old = [t.append(&[(1, "a")]).await, t.append(&[(2, "b")]).await];
+    let lineage = t.rows().await;
+    let first = compacted(&t, None).await;
+    let second = compacted(&t, None).await;
+    let tx = replace(Transaction::new(&t.table), true, &old, &first);
+    commit(&mut t, replace(tx, true, &first, &second)).await;
+    assert_eq!(t.rows().await, lineage);
+}
+
 async fn write(t: &LocalTable, rows: &[(i32, &str)]) -> Vec<DataFile> {
     let schema = t.table.metadata().current_schema().clone();
     t.write(schema, None, vec![t.batch(rows)]).await
@@ -446,6 +483,12 @@ async fn test_transaction_replaces_files_that_it_added() {
                         }
                     });
                     let committed = tx.commit(&catalog).await;
+                    if is_rewrite && version == FormatVersion::V3 {
+                        assert_refused(committed, &context);
+                        t.reload().await;
+                        assert_eq!(t.ids().await.len(), usize::from(has_rows), "{context}");
+                        continue;
+                    }
                     t.table = committed.unwrap_or_else(|e| panic!("{context}: {e}"));
                     let expected: &[i32] = if is_raced { &[2, 3] } else { &[2] };
                     assert_eq!(t.ids().await, expected, "{context}");
@@ -521,6 +564,8 @@ async fn test_first_transaction_after_an_upgrade_replaces_only_files_that_it_add
             let tx = replace(tx.unwrap(), is_rewrite, &[old, first].concat(), &new);
             if replaces_older {
                 assert_conflict(&t, tx).await;
+            } else if is_rewrite {
+                assert_refused(tx.commit(t.catalog.as_ref()).await, "");
             } else {
                 commit(&mut t, tx).await;
                 assert_eq!(unique_row_ids(&t).await.len(), 3);

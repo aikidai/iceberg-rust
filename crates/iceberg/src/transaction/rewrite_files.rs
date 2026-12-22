@@ -40,6 +40,9 @@ use crate::{Error, ErrorKind};
 /// [`schema_with_row_lineage`](crate::metadata_columns::schema_with_row_lineage) and the scanned
 /// `_row_id` and `_last_updated_sequence_number`, as the rows get new row IDs otherwise.
 ///
+/// In that version, rewriting a file that an append or overwrite of the same transaction added fails
+/// with [`ErrorKind::FeatureUnsupported`].
+///
 /// The commit fails with [`crate::CommitErrorKind::Conflict`], without retrying, if rows of a
 /// removed file were deleted, or the file itself was removed, after that snapshot.
 ///

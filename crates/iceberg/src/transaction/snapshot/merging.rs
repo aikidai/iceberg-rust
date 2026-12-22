@@ -39,6 +39,7 @@ use crate::spec::{
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
+use crate::{Error, ErrorKind};
 
 /// What a merging action asks the producer to do.
 ///
@@ -161,6 +162,18 @@ impl MergingIntent {
             .collect();
         let moves_rows = !self.added_data_files.is_empty();
         let newest = validate_planned_files(table, planned, &already_live, moves_rows).await?;
+        if moves_rows
+            && self.keep_sequence_number
+            && table.metadata().format_version() >= FormatVersion::V3
+            && newest.is_some_and(|newest| newest > planned.sequence_number())
+        {
+            return Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "Cannot rewrite data files that the same transaction added in format version 3: \
+                 their rows would lose their last updated sequence number. Commit the transaction \
+                 that adds them first",
+            ));
+        }
         let moved_rows = if !moves_rows {
             MovedRows::None
         } else if self.keep_sequence_number {
