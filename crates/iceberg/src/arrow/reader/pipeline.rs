@@ -570,6 +570,7 @@ impl FileScanTaskReader {
             row_filter_predicates.push(ArrowReader::build_scan_predicate(
                 &predicate,
                 record_batch_stream_builder.parquet_schema(),
+                record_batch_stream_builder.schema(),
                 &iceberg_field_ids,
                 &field_id_map,
                 task.schema(),

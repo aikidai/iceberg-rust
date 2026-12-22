@@ -23,13 +23,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_array::{BooleanArray, RecordBatch};
+use arrow_array::{ArrayRef, BooleanArray, RecordBatch};
 use arrow_schema::{ArrowError, SchemaRef as ArrowSchemaRef};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowPredicate, ArrowPredicateFn, RowSelection};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::schema::types::SchemaDescriptor;
 
+use super::projection::parquet_field_id;
 use super::{ArrowReader, PredicateConverter};
 use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteSet};
@@ -50,6 +51,7 @@ impl ArrowReader {
     pub(super) fn build_scan_predicate(
         predicates: &BoundPredicate,
         parquet_schema: &SchemaDescriptor,
+        arrow_schema: &ArrowSchemaRef,
         iceberg_field_ids: &HashSet<i32>,
         field_id_map: &HashMap<i32, usize>,
         snapshot_schema: &Schema,
@@ -67,16 +69,45 @@ impl ArrowReader {
         columns.sort_unstable();
         let (column_indices, field_ids): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
 
+        // Nested columns only take part in null checks, so they need no conversion.
+        let (nested_roots, nested_columns): (Vec<usize>, Vec<i32>) = arrow_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter_map(|(root, field)| Some((root, parquet_field_id(field)?)))
+            .filter(|(_, id)| {
+                let field = snapshot_schema.field_by_id(*id);
+                iceberg_field_ids.contains(id)
+                    && field.is_some_and(|f| !f.field_type.is_primitive())
+            })
+            .unzip();
+
         // The converter that converts `BoundPredicates` to `ArrowPredicates`
         let mut converter = PredicateConverter {
             parquet_schema,
             column_map: field_id_map,
             column_indices: &column_indices,
+            nested_columns: &nested_columns,
         };
 
         // After collecting required leaf column indices used in the predicate,
         // creates the projection mask for the Arrow predicates.
-        let projection_mask = ProjectionMask::leaves(parquet_schema, column_indices.clone());
+        let nested_leaves = (0..parquet_schema.num_columns())
+            .filter(|leaf| nested_roots.contains(&parquet_schema.get_column_root_idx(*leaf)));
+        let leaves: Vec<usize> = column_indices
+            .iter()
+            .copied()
+            .chain(nested_leaves)
+            .collect();
+        let mut roots: Vec<usize> = leaves
+            .iter()
+            .map(|leaf| parquet_schema.get_column_root_idx(*leaf))
+            .collect();
+        roots.sort_unstable();
+        roots.dedup();
+        let (nested, primitive): (Vec<usize>, Vec<usize>) =
+            (0..roots.len()).partition(|position| nested_roots.contains(&roots[*position]));
+        let projection_mask = ProjectionMask::leaves(parquet_schema, leaves);
         let mut predicate_func = visit(&mut converter, predicates)?;
         // Predicates are bound to the table schema, so convert the filter columns to it, as the
         // reader does for its output (e.g. `int` read as `long`).
@@ -89,11 +120,21 @@ impl ArrowReader {
             .collect();
         let mut transformer =
             RecordBatchTransformerBuilder::new(Arc::new(filter_schema), &root_ids).build();
-        let arrow_predicate = ArrowPredicateFn::new(projection_mask, move |batch| {
-            let batch = transformer
+        let mut convert = move |batch| {
+            transformer
                 .process_record_batch(batch)
-                .map_err(|err| ArrowError::ExternalError(Box::new(err)))?;
-            predicate_func(batch)
+                .map_err(|err| ArrowError::ExternalError(Box::new(err)))
+        };
+        let arrow_predicate = ArrowPredicateFn::new(projection_mask, move |batch: RecordBatch| {
+            if nested.is_empty() {
+                return predicate_func(convert(batch)?);
+            }
+            let mut columns = vec![];
+            if !primitive.is_empty() {
+                columns.extend(named_columns(&convert(batch.project(&primitive)?)?));
+            }
+            columns.extend(named_columns(&batch.project(&nested)?));
+            predicate_func(RecordBatch::try_from_iter(columns)?)
         });
         Ok(Box::new(arrow_predicate))
     }
@@ -468,6 +509,12 @@ pub(super) fn missing_field_values(
         values.insert(field.id, Datum::new(ty.clone(), value.clone()));
     }
     Ok(values)
+}
+
+fn named_columns(batch: &RecordBatch) -> Vec<(String, ArrayRef)> {
+    let schema = batch.schema();
+    let names = schema.fields().iter().map(|field| field.name().clone());
+    names.zip(batch.columns().iter().cloned()).collect()
 }
 
 /// The top-level fields holding `leaf_ids`, pruned to those leaves, in leaf order (the filter

@@ -436,9 +436,20 @@ pub(super) struct PredicateConverter<'a> {
     pub(super) column_map: &'a HashMap<i32, usize>,
     /// The required column indices in Parquet schema for the predicates.
     pub(super) column_indices: &'a Vec<usize>,
+    /// The field ids of the nested columns, which follow the leaf columns in the batch.
+    pub(super) nested_columns: &'a [i32],
 }
 
 impl PredicateConverter<'_> {
+    fn nested_column(&self, reference: &BoundReference) -> Option<usize> {
+        let id = reference.field().id;
+        let position = self
+            .nested_columns
+            .iter()
+            .position(|nested| *nested == id)?;
+        Some(self.column_indices.len() + position)
+    }
+
     /// When visiting a bound reference, we return index of the leaf column in the
     /// required column indices which is used to project the column in the record batch.
     /// Return None if the field id is not found in the column map, which is possible
@@ -590,7 +601,9 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         reference: &BoundReference,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
+        if let Some(idx) = self.nested_column(reference) {
+            Ok(Box::new(move |batch| is_null(batch.column(idx))))
+        } else if let Some(idx) = self.bound_reference(reference)? {
             Ok(Box::new(move |batch| {
                 let column = project_column(&batch, idx)?;
                 is_null(&column)
@@ -606,7 +619,9 @@ impl BoundPredicateVisitor for PredicateConverter<'_> {
         reference: &BoundReference,
         _predicate: &BoundPredicate,
     ) -> Result<Box<PredicateResult>> {
-        if let Some(idx) = self.bound_reference(reference)? {
+        if let Some(idx) = self.nested_column(reference) {
+            Ok(Box::new(move |batch| is_not_null(batch.column(idx))))
+        } else if let Some(idx) = self.bound_reference(reference)? {
             Ok(Box::new(move |batch| {
                 let column = project_column(&batch, idx)?;
                 is_not_null(&column)
@@ -1021,6 +1036,7 @@ mod tests {
             parquet_schema: &parquet_schema,
             column_map: &column_map,
             column_indices: &column_indices,
+            nested_columns: &[],
         };
 
         let mut predicate_fn = visit(&mut converter, &bound).unwrap();

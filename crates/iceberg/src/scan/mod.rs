@@ -21,6 +21,8 @@ mod cache;
 use cache::*;
 mod context;
 use context::*;
+#[cfg(test)]
+mod predicate_tests;
 mod task;
 #[cfg(test)]
 mod task_failure_tests;
