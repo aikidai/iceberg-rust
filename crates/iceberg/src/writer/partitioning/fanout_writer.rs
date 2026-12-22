@@ -22,10 +22,10 @@ use std::marker::PhantomData;
 
 use async_trait::async_trait;
 
+use crate::Result;
 use crate::spec::{PartitionKey, Struct};
 use crate::writer::partitioning::PartitioningWriter;
 use crate::writer::{DefaultInput, DefaultOutput, IcebergWriter, IcebergWriterBuilder};
-use crate::{Error, ErrorKind, Result};
 
 /// A writer that can write data to multiple partitions simultaneously.
 ///
@@ -46,7 +46,9 @@ where
     <O as IntoIterator>::Item: Clone,
 {
     inner_builder: B,
-    partition_writers: HashMap<Struct, B::R>,
+    /// In the order in which the partitions were first written to.
+    writers: Vec<B::R>,
+    writer_indexes: HashMap<Struct, usize>,
     output: Vec<<O as IntoIterator>::Item>,
     _phantom: PhantomData<I>,
 }
@@ -62,7 +64,8 @@ where
     pub fn new(inner_builder: B) -> Self {
         Self {
             inner_builder,
-            partition_writers: HashMap::new(),
+            writers: Vec::new(),
+            writer_indexes: HashMap::new(),
             output: Vec::new(),
             _phantom: PhantomData,
         }
@@ -70,23 +73,21 @@ where
 
     /// Get or create a writer for the specified partition.
     async fn get_or_create_writer(&mut self, partition_key: &PartitionKey) -> Result<&mut B::R> {
-        if !self.partition_writers.contains_key(partition_key.data()) {
-            let writer = self
-                .inner_builder
-                .build(Some(partition_key.clone()))
-                .await?;
-            self.partition_writers
-                .insert(partition_key.data().clone(), writer);
-        }
-
-        self.partition_writers
-            .get_mut(partition_key.data())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Unexpected,
-                    "Failed to get partition writer after creation",
-                )
-            })
+        let index = match self.writer_indexes.get(partition_key.data()) {
+            Some(index) => *index,
+            None => {
+                let writer = self
+                    .inner_builder
+                    .build(Some(partition_key.clone()))
+                    .await?;
+                self.writers.push(writer);
+                let index = self.writers.len() - 1;
+                self.writer_indexes
+                    .insert(partition_key.data().clone(), index);
+                index
+            }
+        };
+        Ok(&mut self.writers[index])
     }
 }
 
@@ -105,7 +106,7 @@ where
 
     async fn close(mut self) -> Result<O> {
         // Close all partition writers
-        for (_, mut writer) in self.partition_writers {
+        for mut writer in self.writers {
             self.output.extend(writer.close().await?);
         }
 
@@ -354,31 +355,13 @@ mod tests {
         // Close writer and get data files
         let data_files = writer.close().await?;
 
-        // Verify files were created for all partitions
-        assert!(
-            data_files.len() >= 3,
-            "Expected at least 3 data files (one per partition), got {}",
-            data_files.len()
-        );
-
-        // Verify that we have files for each partition
-        let mut partitions_found = std::collections::HashSet::new();
-        for data_file in &data_files {
-            partitions_found.insert(data_file.partition.clone());
-        }
-
-        assert!(
-            partitions_found.contains(&partition_value_us),
-            "Missing US partition"
-        );
-        assert!(
-            partitions_found.contains(&partition_value_eu),
-            "Missing EU partition"
-        );
-        assert!(
-            partitions_found.contains(&partition_value_asia),
-            "Missing ASIA partition"
-        );
+        // One file per partition, in the order the partitions were first written to
+        let partitions: Vec<_> = data_files.iter().map(|file| &file.partition).collect();
+        assert_eq!(partitions, [
+            &partition_value_us,
+            &partition_value_eu,
+            &partition_value_asia
+        ]);
 
         Ok(())
     }
