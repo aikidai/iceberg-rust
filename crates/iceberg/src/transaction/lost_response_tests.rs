@@ -162,6 +162,23 @@ where
     G: FnOnce(LocalTable, TableCommit) -> Gut + Send + 'static,
     Gut: Future<Output = ()> + Send + 'static,
 {
+    let error = Error::new(ErrorKind::Commit(kind), "commit failed")
+        .with_retryable(kind == CommitErrorKind::Conflict);
+    refuse_first_with(t, error, instead, before_retry)
+}
+
+fn refuse_first_with<F, Fut, G, Gut>(
+    t: &LocalTable,
+    error: Error,
+    instead: F,
+    before_retry: G,
+) -> (MockCatalog, Arc<AtomicU32>)
+where
+    F: FnOnce(LocalTable) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+    G: FnOnce(LocalTable, TableCommit) -> Gut + Send + 'static,
+    Gut: Future<Output = ()> + Send + 'static,
+{
     let updates = Arc::new(AtomicU32::new(0));
     let refused: Arc<Mutex<Option<TableCommit>>> = Arc::default();
     let mut catalog = MockCatalog::new();
@@ -181,19 +198,18 @@ where
         })
     });
     let (local, count) = (t.clone(), updates.clone());
-    let mut instead = Some(instead);
+    let mut instead = Some((instead, error));
     catalog.expect_update_table().returning_st(move |commit| {
         count.fetch_add(1, Ordering::SeqCst);
         let mut local = local.clone();
-        let Some(instead) = instead.take() else {
+        let Some((instead, error)) = instead.take() else {
             return Box::pin(async move { local.catalog.update_table(commit).await });
         };
         *refused.lock().unwrap() = Some(commit);
         Box::pin(async move {
             local.reload().await;
             instead(local).await;
-            Err(Error::new(ErrorKind::Commit(kind), "commit failed")
-                .with_retryable(kind == CommitErrorKind::Conflict))
+            Err(error)
         })
     });
     (catalog, updates)
@@ -705,6 +721,79 @@ async fn test_landed_change_is_found_below_a_similar_one() {
     }
 }
 
+#[tokio::test]
+async fn test_certain_rejection_is_retried_if_the_log_is_short() {
+    for change in Change::WITHOUT_SNAPSHOT {
+        for is_certain in [false, true] {
+            let context = format!("{change:?} {is_certain}");
+            let (mut t, tx, ids) = change.prepare().await;
+            let conflict = Error::new(ErrorKind::Commit(CommitErrorKind::Conflict), "conflict");
+            let mut conflict = conflict.with_retryable(true);
+            if is_certain {
+                conflict = conflict.with_commit_rejected();
+            }
+            let shorten_log = |t: LocalTable| async move {
+                keep_one_log_entry(&t).await;
+            };
+            let (catalog, updates) =
+                refuse_first_with(&t, conflict, shorten_log, nothing_before_retry);
+            let result = tx.commit(&catalog).await;
+            if is_certain {
+                t.table = result.unwrap_or_else(|e| panic!("{context}: {e}"));
+                assert_eq!(updates.load(Ordering::SeqCst), 2, "{context}");
+                change.assert_in_effect(&t, &ids, &context).await;
+            } else {
+                let unknown = ErrorKind::Commit(CommitErrorKind::StateUnknown);
+                assert_eq!(result.err().unwrap().kind(), unknown, "{context}");
+            }
+        }
+    }
+}
+
+/// The rejection of a retry does not prove that the catalog will not apply the first attempt.
+#[tokio::test]
+async fn test_rejection_does_not_cover_an_earlier_attempt() {
+    let conflict = || {
+        let conflict = Error::new(ErrorKind::Commit(CommitErrorKind::Conflict), "conflict");
+        conflict.with_retryable(true)
+    };
+    let denied = || Error::new(ErrorKind::Unexpected, "access denied");
+    for is_open in [false, true] {
+        for last in [conflict, denied] {
+            let mut t = LocalTable::new(FormatVersion::V2).await;
+            t.append(&[(1, "a")]).await;
+            t.table = set_property(&t, TableProperties::PROPERTY_COMMIT_NUM_RETRIES, "1").await;
+            let schema = t.table.metadata().current_schema().clone();
+            let files = t.write(schema, None, vec![t.batch(&[(2, "b")])]).await;
+            let tx = Transaction::new(&t.table);
+            let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+            let commits = Arc::new(Mutex::new(vec![]));
+            let mut catalog = MockCatalog::new();
+            let inner = t.catalog.clone();
+            catalog.expect_load_table().returning_st(move |ident| {
+                let (inner, ident) = (inner.clone(), ident.clone());
+                Box::pin(async move { inner.load_table(&ident).await })
+            });
+            let seen = commits.clone();
+            catalog.expect_update_table().returning_st(move |commit| {
+                seen.lock().unwrap().push(commit);
+                let error = match seen.lock().unwrap().len() {
+                    1 if is_open => conflict(),
+                    1 => conflict().with_commit_rejected(),
+                    _ => last().with_commit_rejected(),
+                };
+                Box::pin(async move { Err(error) })
+            });
+            let error = tx.commit(&catalog).await.err().unwrap();
+            assert_eq!(error.kind(), last().kind());
+            assert_eq!(error.is_commit_rejected(), !is_open, "{error}");
+            let mut commits = std::mem::take(&mut *commits.lock().unwrap());
+            assert_eq!(commits.len(), 2);
+            t.catalog.update_table(commits.remove(0)).await.unwrap();
+        }
+    }
+}
+
 /// The catalog finds the conflict when it applies the commit to the table it loaded.
 #[tokio::test]
 async fn test_commit_refused_before_the_request_is_retried() {
@@ -851,4 +940,71 @@ async fn test_reused_sequence_number_does_not_rule_a_commit_out() {
     let unknown = ErrorKind::Commit(CommitErrorKind::StateUnknown);
     assert_eq!(err.kind(), unknown);
     assert_eq!(updates.load(Ordering::SeqCst), 1);
+}
+
+/// Adds a snapshot without a parent, under a number that is already used, to its own branch.
+async fn add_root_snapshot(t: &mut LocalTable, like: &Snapshot, sequence_number: i64) {
+    let root = Snapshot::builder()
+        .with_snapshot_id(1)
+        .with_sequence_number(sequence_number)
+        .with_timestamp_ms(t.table.metadata().last_updated_ms())
+        .with_manifest_list(like.manifest_list())
+        .with_summary(like.summary().clone())
+        .build();
+    t.update(vec![TableUpdate::AddSnapshot { snapshot: root }])
+        .await;
+    t.set_ref("other", 1, false).await;
+}
+
+#[tokio::test]
+async fn test_root_snapshot_with_our_number_does_not_rule_a_commit_out() {
+    let mut t = LocalTable::new(FormatVersion::V2).await;
+    t.append(&[(1, "a")]).await;
+    let first = t.table.metadata().current_snapshot().unwrap().clone();
+    let schema = t.table.metadata().current_schema().clone();
+    let files = t.write(schema, None, vec![t.batch(&[(2, "b")])]).await;
+    let tx = Transaction::new(&t.table);
+    let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+    let apply_and_undo = |mut t: LocalTable, refused| async move {
+        t.catalog.update_table(refused).await.unwrap();
+        t.reload().await;
+        let ours = t.table.metadata().current_snapshot().unwrap().clone();
+        t.set_ref(MAIN_BRANCH, first.snapshot_id(), false).await;
+        t.update(vec![TableUpdate::RemoveSnapshots {
+            snapshot_ids: vec![ours.snapshot_id()],
+        }])
+        .await;
+        add_root_snapshot(&mut t, &first, ours.sequence_number()).await;
+    };
+    let kind = CommitErrorKind::Conflict;
+    let (catalog, updates) = refuse_first(&t, kind, nothing, apply_and_undo);
+    let err = tx.commit(&catalog).await.err().unwrap();
+    let unknown = ErrorKind::Commit(CommitErrorKind::StateUnknown);
+    assert_eq!(err.kind(), unknown);
+    assert_eq!(updates.load(Ordering::SeqCst), 1);
+}
+
+/// The first snapshot of a branch can still be added after another one took its number.
+#[tokio::test]
+async fn test_superseded_first_snapshot_is_looked_for_before_the_retry() {
+    let mut t = LocalTable::new(FormatVersion::V2).await;
+    let schema = t.table.metadata().current_schema().clone();
+    let files = t.write(schema, None, vec![t.batch(&[(1, "a")])]).await;
+    let tx = Transaction::new(&t.table);
+    let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+    let mut other = LocalTable::new(FormatVersion::V2).await;
+    other.append(&[(9, "z")]).await;
+    let like = other.table.metadata().current_snapshot().unwrap().clone();
+    let take_the_number = move |mut t: LocalTable| async move {
+        add_root_snapshot(&mut t, &like, 1).await;
+    };
+    let apply = |t: LocalTable, refused: TableCommit| async move {
+        let refused = refused.without_optional_base_metadata();
+        t.catalog.update_table(refused).await.unwrap();
+    };
+    let kind = CommitErrorKind::Conflict;
+    let (catalog, updates) = refuse_first(&t, kind, take_the_number, apply);
+    t.table = tx.commit(&catalog).await.unwrap();
+    assert_eq!(updates.load(Ordering::SeqCst), 1);
+    assert_eq!(t.ids().await, vec![1]);
 }

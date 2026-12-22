@@ -390,7 +390,8 @@ impl Transaction {
                 action_commit,
                 &mut existing_updates,
                 &mut existing_requirements,
-            )?;
+            )?
+            .staged_on(self.table.metadata_ref());
         }
 
         if requires_base_metadata {
@@ -407,7 +408,7 @@ impl Transaction {
         let result = match catalog.update_table(table_commit).await {
             Ok(result) => result,
             Err(error) => {
-                if !error.is_before_commit_request() {
+                if !error.is_commit_rejected() {
                     self.pending_attempt = Some(Attempt {
                         base: self.table.clone(),
                         updates: existing_updates,
@@ -416,6 +417,8 @@ impl Transaction {
                 let Some(attempt) = self.pending_attempt.take() else {
                     return Err(error);
                 };
+                // The rejection says nothing about an earlier attempt, which can still be applied.
+                let error = error.without_commit_rejected();
                 let (result, attempt) = attempt.resolve(catalog, error).await;
                 self.pending_attempt = attempt;
                 return result;

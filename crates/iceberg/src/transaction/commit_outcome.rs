@@ -21,7 +21,7 @@
 //! its own commit.
 
 use crate::error::Result;
-use crate::spec::{Snapshot, TableMetadata};
+use crate::spec::{Snapshot, SnapshotRef, TableMetadata};
 use crate::table::Table;
 use crate::transaction::Transaction;
 use crate::{Catalog, CommitErrorKind, Error, ErrorKind, TableUpdate};
@@ -150,8 +150,9 @@ impl Attempt {
         if metadata.last_sequence_number() < ours {
             return Outcome::Pending;
         }
-        let mut snapshots = metadata.snapshots();
-        if has_unique_number(added) && snapshots.any(|other| other.sequence_number() == ours) {
+        let has_our_number =
+            |other: &SnapshotRef| other.sequence_number() == ours && has_unique_number(other);
+        if has_unique_number(added) && metadata.snapshots().any(has_our_number) {
             return Outcome::Superseded;
         }
         if self.any_state_since_base(current, has_ours).await != Some(false) {

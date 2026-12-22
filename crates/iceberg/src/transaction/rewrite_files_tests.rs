@@ -403,3 +403,192 @@ async fn test_rewrite_planned_before_the_first_row_ids_conflicts() {
     assert_conflict(&t, tx).await;
     assert_eq!(unique_row_ids(&t).await, before);
 }
+
+/// Replaces `old` in an action of the transaction `tx`.
+fn replace(tx: Transaction, is_rewrite: bool, old: &[DataFile], new: &[DataFile]) -> Transaction {
+    let tx = if is_rewrite {
+        let action = tx.rewrite_files().delete_data_files(old.to_vec());
+        action.add_data_files(new.to_vec()).apply(tx)
+    } else {
+        let action = tx.overwrite().delete_data_files(old.to_vec());
+        action.add_data_files(new.to_vec()).apply(tx)
+    };
+    tx.unwrap()
+}
+
+/// The rewritten rows would keep the sequence number of the planned snapshot, which is lower than
+/// that of the snapshot that added them.
+fn assert_refused(result: crate::Result<Table>, context: &str) {
+    let err = result.err().unwrap();
+    assert_eq!(
+        err.kind(),
+        ErrorKind::FeatureUnsupported,
+        "{context}: {err}"
+    );
+    assert!(!err.retryable());
+}
+
+#[tokio::test]
+async fn test_rewrite_drops_an_added_file_without_live_rows() {
+    let mut t = LocalTable::new(FormatVersion::V3).await;
+    t.append(&[(1, "a")]).await;
+    let added = write(&t, &[(2, "b")]).await;
+    let tx = Transaction::new(&t.table);
+    let tx = tx.fast_append().add_data_files(added.clone()).apply(tx);
+    commit(&mut t, replace(tx.unwrap(), true, &added, &[])).await;
+    assert_eq!(t.ids().await, vec![1]);
+}
+
+/// The files of a rewrite have the sequence number of the planned snapshot, so rewriting them
+/// again in the same transaction does not change their rows' lineage.
+#[tokio::test]
+async fn test_transaction_rewrites_files_twice() {
+    let mut t = LocalTable::new(FormatVersion::V3).await;
+    let old = [t.append(&[(1, "a")]).await, t.append(&[(2, "b")]).await];
+    let lineage = t.rows().await;
+    let first = compacted(&t, None).await;
+    let second = compacted(&t, None).await;
+    let tx = replace(Transaction::new(&t.table), true, &old, &first);
+    commit(&mut t, replace(tx, true, &first, &second)).await;
+    assert_eq!(t.rows().await, lineage);
+}
+
+async fn write(t: &LocalTable, rows: &[(i32, &str)]) -> Vec<DataFile> {
+    let schema = t.table.metadata().current_schema().clone();
+    t.write(schema, None, vec![t.batch(rows)]).await
+}
+
+#[tokio::test]
+async fn test_transaction_replaces_files_that_it_added() {
+    for version in [FormatVersion::V1, FormatVersion::V2, FormatVersion::V3] {
+        for is_rewrite in [false, true] {
+            for has_rows in [false, true] {
+                for is_raced in [false, true] {
+                    let context = format!("{version:?} {is_rewrite} {has_rows} {is_raced}");
+                    let mut t = LocalTable::new(version).await;
+                    let mut old = vec![];
+                    if has_rows {
+                        old.push(t.append(&[(1, "a")]).await);
+                    }
+                    let first = write(&t, &[(1, "a"), (2, "b")]).await;
+                    let second = write(&t, &[(1, "a"), (2, "b")]).await;
+                    let third = write(&t, &[(2, "b")]).await;
+                    let tx = Transaction::new(&t.table);
+                    let tx = tx.fast_append().add_data_files(first.clone()).apply(tx);
+                    let tx = replace(tx.unwrap(), is_rewrite, &[old, first].concat(), &second);
+                    let tx = replace(tx, is_rewrite, &second, &third);
+                    let catalog = t.racing_catalog(move |mut t| async move {
+                        if is_raced {
+                            t.append(&[(3, "c")]).await;
+                        }
+                    });
+                    let committed = tx.commit(&catalog).await;
+                    if is_rewrite && version == FormatVersion::V3 {
+                        assert_refused(committed, &context);
+                        t.reload().await;
+                        assert_eq!(t.ids().await.len(), usize::from(has_rows), "{context}");
+                        continue;
+                    }
+                    t.table = committed.unwrap_or_else(|e| panic!("{context}: {e}"));
+                    let expected: &[i32] = if is_raced { &[2, 3] } else { &[2] };
+                    assert_eq!(t.ids().await, expected, "{context}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_transaction_does_not_replace_files_that_others_added() {
+    for is_rewrite in [false, true] {
+        let mut t = LocalTable::new(FormatVersion::V3).await;
+        t.append(&[(1, "a")]).await;
+        let first = write(&t, &[(2, "b")]).await;
+        let new = write(&t, &[(2, "b")]).await;
+        let mut other = t.clone();
+        let theirs = other.append(&[(3, "c")]).await;
+        let tx = Transaction::new(&t.table);
+        let tx = tx.fast_append().add_data_files(first.clone()).apply(tx);
+        let tx = replace(
+            tx.unwrap(),
+            is_rewrite,
+            &[vec![theirs], first].concat(),
+            &new,
+        );
+        assert_conflict(&t, tx).await;
+        t.reload().await;
+        assert_eq!(t.ids().await, vec![1, 3]);
+    }
+}
+
+/// Rewritten rows keep the sequence number of the planned snapshot. An equality delete between
+/// that snapshot and the file they came from must not start to apply to them.
+#[tokio::test]
+async fn test_rewrite_of_an_added_file_does_not_expose_rows_to_older_deletes() {
+    for is_raced in [false, true] {
+        let mut t = LocalTable::new(FormatVersion::V2).await;
+        t.append(&[(1, "old")]).await;
+        let deletes = t.equality_deletes(None, &[1]).await;
+        let first = write(&t, &[(1, "new"), (2, "b")]).await;
+        let second = write(&t, &[(1, "new"), (2, "b")]).await;
+        let mut tx = Transaction::new(&t.table);
+        if !is_raced {
+            let action = tx.row_delta();
+            let action = action.add_unchecked_delete_files(vec![deletes.clone()]);
+            tx = action.apply(tx).unwrap();
+        }
+        let tx = tx.fast_append().add_data_files(first.clone()).apply(tx);
+        let tx = replace(tx.unwrap(), true, &first, &second);
+        let catalog = t.racing_catalog(move |mut t| async move {
+            if is_raced {
+                t.commit_deletes(vec![deletes]).await;
+            }
+        });
+        assert_commit_error(tx.commit(&catalog).await, CommitErrorKind::Conflict);
+    }
+}
+
+/// The first commit after an upgrade gives row IDs to all rows, also to those of older files.
+#[tokio::test]
+async fn test_first_transaction_after_an_upgrade_replaces_only_files_that_it_added() {
+    for replaces_older in [false, true] {
+        for is_rewrite in [false, true] {
+            let mut t = LocalTable::new(FormatVersion::V2).await;
+            let mut old = vec![t.append(&[(1, "a")]).await];
+            t.upgrade(FormatVersion::V3).await;
+            let first = write(&t, &[(2, "b"), (3, "c")]).await;
+            let new = write(&t, &[(2, "b"), (3, "c")]).await;
+            let tx = Transaction::new(&t.table);
+            let tx = tx.fast_append().add_data_files(first.clone()).apply(tx);
+            old.truncate(usize::from(replaces_older));
+            let tx = replace(tx.unwrap(), is_rewrite, &[old, first].concat(), &new);
+            if replaces_older {
+                assert_conflict(&t, tx).await;
+            } else if is_rewrite {
+                assert_refused(tx.commit(t.catalog.as_ref()).await, "");
+            } else {
+                commit(&mut t, tx).await;
+                assert_eq!(unique_row_ids(&t).await.len(), 3);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_transaction_does_not_take_files_of_expired_snapshots_for_its_own() {
+    for is_rewrite in [false, true] {
+        let mut t = LocalTable::new(FormatVersion::V2).await;
+        let first = write(&t, &[(1, "a")]).await;
+        let new = write(&t, &[(2, "b")]).await;
+        let tx = Transaction::new(&t.table);
+        let tx = tx.fast_append().add_data_files(first).apply(tx).unwrap();
+        let theirs = t.append(&[(2, "b")]).await;
+        t.append(&[(3, "c")]).await;
+        let expiry = Transaction::new(&t.table);
+        let action = expiry.expire_snapshots().expire_older_than_ms(i64::MAX);
+        let expiry = action.retain_last(1).apply(expiry).unwrap();
+        commit(&mut t, expiry).await;
+        assert_eq!(t.table.metadata().snapshots().len(), 1);
+        assert_conflict(&t, replace(tx, is_rewrite, &[theirs], &new)).await;
+    }
+}

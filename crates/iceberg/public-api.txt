@@ -1504,6 +1504,7 @@ pub struct iceberg::scan::FileScanTaskDeleteFile
 impl iceberg::scan::FileScanTaskDeleteFile
 pub fn iceberg::scan::FileScanTaskDeleteFile::content_offset(&self) -> core::option::Option<u64>
 pub fn iceberg::scan::FileScanTaskDeleteFile::content_size_in_bytes(&self) -> core::option::Option<u64>
+pub fn iceberg::scan::FileScanTaskDeleteFile::data_sequence_number(&self) -> core::option::Option<i64>
 pub fn iceberg::scan::FileScanTaskDeleteFile::equality_ids(&self) -> core::option::Option<&[i32]>
 pub fn iceberg::scan::FileScanTaskDeleteFile::file_format(&self) -> iceberg::spec::DataFileFormat
 pub fn iceberg::scan::FileScanTaskDeleteFile::file_path(&self) -> &str
@@ -1523,7 +1524,7 @@ impl core::fmt::Debug for iceberg::scan::FileScanTaskDeleteFile
 pub fn iceberg::scan::FileScanTaskDeleteFile::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for iceberg::scan::FileScanTaskDeleteFile
 impl iceberg::scan::FileScanTaskDeleteFile
-pub fn iceberg::scan::FileScanTaskDeleteFile::builder() -> FileScanTaskDeleteFileBuilder<((), (), (), (), (), (), (), (), (), (), ())>
+pub fn iceberg::scan::FileScanTaskDeleteFile::builder() -> FileScanTaskDeleteFileBuilder<((), (), (), (), (), (), (), (), (), (), (), ())>
 impl serde_core::ser::Serialize for iceberg::scan::FileScanTaskDeleteFile
 pub fn iceberg::scan::FileScanTaskDeleteFile::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for iceberg::scan::FileScanTaskDeleteFile
@@ -2152,6 +2153,7 @@ pub fn iceberg::spec::DataFile::lower_bounds(&self) -> &std::collections::hash::
 pub fn iceberg::spec::DataFile::nan_value_counts(&self) -> &std::collections::hash::map::HashMap<i32, u64>
 pub fn iceberg::spec::DataFile::null_value_counts(&self) -> &std::collections::hash::map::HashMap<i32, u64>
 pub fn iceberg::spec::DataFile::partition(&self) -> &iceberg::spec::Struct
+pub fn iceberg::spec::DataFile::partition_spec_id(&self) -> i32
 pub fn iceberg::spec::DataFile::record_count(&self) -> u64
 pub fn iceberg::spec::DataFile::referenced_data_file(&self) -> core::option::Option<alloc::string::String>
 pub fn iceberg::spec::DataFile::sort_order_id(&self) -> core::option::Option<i32>
@@ -3685,6 +3687,7 @@ impl core::clone::Clone for iceberg::transaction::UpdateStatisticsAction
 pub fn iceberg::transaction::UpdateStatisticsAction::clone(&self) -> iceberg::transaction::UpdateStatisticsAction
 pub struct iceberg::transaction::UpgradeFormatVersionAction
 impl iceberg::transaction::UpgradeFormatVersionAction
+pub fn iceberg::transaction::UpgradeFormatVersionAction::require_snapshot(self, snapshot_id: core::option::Option<i64>) -> Self
 pub fn iceberg::transaction::UpgradeFormatVersionAction::set_format_version(self, format_version: iceberg::spec::FormatVersion) -> Self
 impl core::clone::Clone for iceberg::transaction::UpgradeFormatVersionAction
 pub fn iceberg::transaction::UpgradeFormatVersionAction::clone(&self) -> iceberg::transaction::UpgradeFormatVersionAction
@@ -4108,10 +4111,12 @@ pub fn iceberg::ViewUpdate::deserialize<__D>(__deserializer: __D) -> core::resul
 pub struct iceberg::Error
 impl iceberg::Error
 pub fn iceberg::Error::backtrace(&self) -> &std::backtrace::Backtrace
+pub fn iceberg::Error::is_commit_rejected(&self) -> bool
 pub fn iceberg::Error::kind(&self) -> iceberg::ErrorKind
 pub fn iceberg::Error::message(&self) -> &str
 pub fn iceberg::Error::new(kind: iceberg::ErrorKind, message: impl core::convert::Into<alloc::string::String>) -> Self
 pub fn iceberg::Error::retryable(&self) -> bool
+pub fn iceberg::Error::with_commit_rejected(self) -> Self
 pub fn iceberg::Error::with_context(self, key: &'static str, value: impl core::convert::Into<alloc::string::String>) -> Self
 pub fn iceberg::Error::with_retryable(self, retryable: bool) -> Self
 pub fn iceberg::Error::with_source(self, src: impl core::convert::Into<anyhow::Error>) -> Self

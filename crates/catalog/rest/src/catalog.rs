@@ -39,7 +39,8 @@ use reqwest::{Client, Method, StatusCode, Url, header};
 
 use crate::auth::{AUTH_TYPE_OAUTH2, AuthManager, AuthSession, NoopAuthManager, OAuth2Manager};
 use crate::client::{
-    HttpClient, deserialize_catalog_response, deserialize_unexpected_catalog_error,
+    HttpClient, commit_state_unknown, deserialize_catalog_response,
+    deserialize_unexpected_catalog_error,
 };
 use crate::endpoint::{Endpoint, V1_NAMESPACE_EXISTS, V1_TABLE_EXISTS, V1_UNREGISTER_TABLE};
 use crate::properties::{
@@ -357,12 +358,15 @@ impl RestCatalogClient {
         context: &SessionContext,
         request: HttpRequest,
     ) -> Result<HttpResponse> {
-        let session = self
-            .auth_manager
-            .contextual_session(context, Arc::clone(&self.catalog_session))
-            .await?;
+        let session = self.session(context).await?;
         self.http_client
             .query_catalog(session.as_ref(), request)
+            .await
+    }
+
+    async fn session(&self, context: &SessionContext) -> Result<Arc<dyn AuthSession>> {
+        self.auth_manager
+            .contextual_session(context, Arc::clone(&self.catalog_session))
             .await
     }
 
@@ -1376,10 +1380,16 @@ impl SessionCatalog for RestSessionCatalog {
         )?;
 
         client.invalidate_table(context, commit.identifier());
-        let http_response = client.query_catalog(context, request).await?;
+        let session = client.session(context).await?;
+        let http_response = client
+            .http_client
+            .send_commit(session.as_ref(), request)
+            .await?;
 
         let response: CommitTableResponse = match http_response.status() {
-            StatusCode::OK => deserialize_catalog_response(http_response)?,
+            StatusCode::OK => deserialize_catalog_response(http_response).map_err(|error| {
+                commit_state_unknown("The response to the commit cannot be read").with_source(error)
+            })?,
             StatusCode::NOT_FOUND => {
                 return Err(Error::new(
                     ErrorKind::TableNotFound,
@@ -1393,18 +1403,18 @@ impl SessionCatalog for RestSessionCatalog {
                 )
                 .with_retryable(true));
             }
-            StatusCode::INTERNAL_SERVER_ERROR
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT => {
-                return Err(Error::new(
-                    ErrorKind::Commit(CommitErrorKind::StateUnknown),
-                    "The catalog failed with a server error; the commit state is unknown.",
-                )
-                .with_source(deserialize_unexpected_catalog_error(
-                    http_response,
-                    client.http_client.disable_header_redaction(),
-                )));
+            status
+                if status.is_success()
+                    || status.is_server_error()
+                    || status == StatusCode::REQUEST_TIMEOUT =>
+            {
+                return Err(
+                    commit_state_unknown(&format!("The catalog answered with {status}"))
+                        .with_source(deserialize_unexpected_catalog_error(
+                            http_response,
+                            client.http_client.disable_header_redaction(),
+                        )),
+                );
             }
             _ => {
                 return Err(deserialize_unexpected_catalog_error(
@@ -1574,7 +1584,7 @@ pub(crate) use tests::RestCatalogTestFixture;
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::io::{BufReader, Write};
+    use std::io::{BufReader, Read, Write};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -5747,10 +5757,14 @@ mod tests {
     }
 
     #[rstest]
+    #[case(200)]
+    #[case(202)]
+    #[case(408)]
     #[case(500)]
     #[case(502)]
     #[case(503)]
     #[case(504)]
+    #[case(507)]
     #[tokio::test]
     async fn test_update_table_server_error_is_commit_state_unknown(#[case] status: usize) {
         let mut server = Server::new_async().await;
@@ -5805,11 +5819,100 @@ mod tests {
             (
                 ErrorKind::Commit(CommitErrorKind::StateUnknown),
                 false,
-                true
+                // The body of a successful response may contain credentials.
+                status != 200
             )
         );
         config_mock.assert_async().await;
         update_table_mock.assert_async().await;
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Response {
+        /// The connection ends before the response.
+        Lost,
+        /// The connection ends within the response.
+        Truncated,
+        /// Like `Lost`, but the commit was applied.
+        AppliedAndLost,
+        /// The server is gone before the commit is sent.
+        NotSent,
+    }
+
+    #[rstest]
+    #[case(Response::Lost, Some(ErrorKind::Commit(CommitErrorKind::StateUnknown)))]
+    #[case(
+        Response::Truncated,
+        Some(ErrorKind::Commit(CommitErrorKind::StateUnknown))
+    )]
+    #[case(Response::AppliedAndLost, None)]
+    #[case(Response::NotSent, Some(ErrorKind::Unexpected))]
+    #[tokio::test]
+    async fn test_update_table_without_a_response(
+        #[case] response: Response,
+        #[case] expected: Option<ErrorKind>,
+    ) {
+        let path = format!(
+            "{}/testdata/load_table_response.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut table: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut listener = Some(listener);
+            let mut loads = 0;
+            while let Some(open) = &listener {
+                let (mut stream, _) = open.accept().unwrap();
+                let mut request = vec![0; 1 << 16];
+                let length = stream.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..length]).to_string();
+                let is_commit = request.starts_with("POST");
+                loads += usize::from(request.contains("/tables/") && !is_commit);
+                // The transaction loads the table again before it commits.
+                if response == Response::NotSent && loads == 2 {
+                    listener = None;
+                }
+                if is_commit && response == Response::AppliedAndLost {
+                    table["metadata"]["properties"]["key"] = json!("value");
+                    table["metadata-location"] = json!("s3://warehouse/00002.metadata.json");
+                }
+                if is_commit && response != Response::Truncated {
+                    continue;
+                }
+                let body = if request.contains("/v1/config") {
+                    json!({"defaults": {}, "overrides": {}}).to_string()
+                } else {
+                    table.to_string()
+                };
+                let length = body.len() + usize::from(is_commit);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {length}\r\n\r\n{body}"
+                )
+                .unwrap();
+            }
+        });
+
+        let catalog = RestCatalog::new(
+            SessionContext::empty(),
+            RestCatalogTestFixture::builder().uri(uri).build(),
+            None,
+            Some(Arc::new(LocalFsStorageFactory)),
+            Runtime::current(),
+            None,
+        )
+        .await
+        .unwrap();
+        let ident = TableIdent::from_strs(["ns1", "test1"]).unwrap();
+        let table = catalog.load_table(&ident).await.unwrap();
+        let tx = Transaction::new(&table);
+        let action = tx.update_table_properties();
+        let action = action.set("key".to_string(), "value".to_string());
+        let tx = action.apply(tx).unwrap();
+        let result = tx.commit(&catalog).await;
+        assert_eq!(result.err().map(|error| error.kind()), expected);
     }
 
     #[tokio::test]

@@ -338,6 +338,10 @@ impl DataFile {
     pub fn sort_order_id(&self) -> Option<i32> {
         self.sort_order_id
     }
+    /// Get the id of the partition spec that the file's partition belongs to.
+    pub fn partition_spec_id(&self) -> i32 {
+        self.partition_spec_id
+    }
     /// Get the fully qualified referenced location for the corresponding data file.
     /// Positional delete files could have the field set, and deletion vectors must the field set.
     pub fn referenced_data_file(&self) -> Option<String> {

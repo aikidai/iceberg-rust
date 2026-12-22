@@ -1286,6 +1286,7 @@ impl Catalog for SqlCatalog {
             .await?;
 
         let staged_metadata_location_str = staged_metadata_location.to_string();
+        let mut transaction = self.connection.begin().await.map_err(from_sqlx_error)?;
         let update_result = self
             .execute(
                 &format!(
@@ -1306,7 +1307,7 @@ impl Catalog for SqlCatalog {
                     Some(&table_ident.namespace().join(".")),
                     Some(current_metadata_location.as_str()),
                 ],
-                None,
+                Some(&mut transaction),
             )
             .await?;
 
@@ -1315,8 +1316,16 @@ impl Catalog for SqlCatalog {
                 ErrorKind::Commit(CommitErrorKind::Conflict),
                 format!("Commit conflicted for table: {table_ident}"),
             )
-            .with_retryable(true));
+            .with_retryable(true)
+            .with_commit_rejected());
         }
+        transaction.commit().await.map_err(|error| {
+            Error::new(
+                ErrorKind::Commit(CommitErrorKind::StateUnknown),
+                format!("Commit to table {table_ident} failed; the commit state is unknown"),
+            )
+            .with_source(error)
+        })?;
 
         delete_removed_metadata_files(
             staged_table.file_io(),
@@ -1341,6 +1350,7 @@ mod tests {
     use iceberg::io::LocalFsStorageFactory;
     use iceberg::spec::{NestedField, PartitionSpec, PrimitiveType, Schema, SortOrder, Type};
     use iceberg::table::Table;
+    use iceberg::transaction::{ApplyTransactionAction, Transaction};
     use iceberg::{
         Catalog, CatalogBuilder, CommitErrorKind, ErrorKind, Namespace, NamespaceIdent,
         TableCreation, TableIdent,
@@ -1754,6 +1764,36 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn test_update_table_reports_whether_the_commit_was_rejected() {
+        let catalog = new_commit_error_catalog().await;
+        let ident = TableIdent::from_strs(["ns", "t"]).unwrap();
+        create_namespace(&catalog, ident.namespace()).await;
+        create_table(&catalog, &ident).await;
+        let conflict = "BEFORE UPDATE ON iceberg_tables BEGIN SELECT RAISE(IGNORE); END";
+        let failed_commit =
+            "AFTER UPDATE ON iceberg_tables BEGIN INSERT INTO child VALUES (1); END";
+        for (trigger, kind, is_rejected) in [
+            (conflict, CommitErrorKind::Conflict, true),
+            (failed_commit, CommitErrorKind::StateUnknown, false),
+        ] {
+            let table = catalog.load_table(&ident).await.unwrap();
+            let tx = Transaction::new(&table);
+            let action = tx.update_table_properties();
+            let action = action.set("key".to_string(), "value".to_string());
+            let tx = action.apply(tx).unwrap();
+            let trigger = format!("CREATE TRIGGER fail_update {trigger}");
+            catalog.connection.execute(trigger.as_str()).await.unwrap();
+            let error = tx.commit(&catalog).await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Commit(kind));
+            assert_eq!(error.is_commit_rejected(), is_rejected);
+            let drop_trigger = "DROP TRIGGER fail_update";
+            catalog.connection.execute(drop_trigger).await.unwrap();
+            let current = catalog.load_table(&ident).await.unwrap();
+            assert_eq!(current.metadata_location(), table.metadata_location());
+        }
     }
 
     // Regression test: storage-backend props set on the catalog must reach
