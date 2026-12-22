@@ -25,7 +25,7 @@ use crate::spec::{DataContentType, DataFile, Operation};
 use crate::table::Table;
 use crate::transaction::action::CommitStatus;
 use crate::transaction::snapshot::merging::{MergingIntent, MergingSnapshotProducer};
-use crate::transaction::snapshot::validate_files_not_live;
+use crate::transaction::snapshot::{validate_files_not_live, validate_required_snapshot};
 use crate::transaction::{ActionCommit, TransactionAction};
 use crate::{Error, ErrorKind};
 
@@ -94,7 +94,7 @@ impl OverwriteAction {
     ///
     /// # Errors
     ///
-    /// The commit fails with [`crate::ErrorKind::PreconditionFailed`], without retrying, if
+    /// The commit fails with [`crate::CommitErrorKind::StaleSnapshot`], without retrying, if
     /// another snapshot is current.
     pub fn require_snapshot(mut self, snapshot_id: Option<i64>) -> Self {
         self.required_snapshot = Some(snapshot_id);
@@ -139,19 +139,6 @@ impl OverwriteAction {
         }
         Ok(())
     }
-
-    fn validate_snapshot(&self, table: &Table) -> Result<()> {
-        let current = table.metadata().current_snapshot_id();
-        match self.required_snapshot {
-            Some(required) if required != current => Err(Error::new(
-                ErrorKind::PreconditionFailed,
-                "The table changed after the snapshot this overwrite was computed from",
-            )
-            .with_context("required snapshot", format!("{required:?}"))
-            .with_context("current snapshot", format!("{current:?}"))),
-            _ => Ok(()),
-        }
-    }
 }
 
 #[async_trait]
@@ -186,7 +173,7 @@ impl TransactionAction for OverwriteAction {
         table: &Table,
     ) -> Result<ActionCommit> {
         self.validate()?;
-        self.validate_snapshot(table)?;
+        validate_required_snapshot(table, self.required_snapshot)?;
         if self.check_duplicate {
             validate_files_not_live(table, &self.added_data_files).await?;
         }
@@ -211,7 +198,7 @@ mod tests {
     use crate::transaction::snapshot::merging::{MergingIntent, MergingSnapshotProducer};
     use crate::transaction::tests::{make_v2_minimal_table, make_v3_minimal_table_in_catalog};
     use crate::transaction::{ApplyTransactionAction, Transaction};
-    use crate::{Catalog, ErrorKind, TableCreation};
+    use crate::{Catalog, CommitErrorKind, ErrorKind, TableCreation};
 
     async fn current_manifest_entries(table: &Table) -> Vec<(ManifestStatus, String)> {
         let snapshot = table.metadata().current_snapshot().unwrap();
@@ -436,7 +423,10 @@ mod tests {
         .await;
         for tx in stale {
             let err = tx.commit(&catalog).await.err().unwrap();
-            assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+            assert_eq!(
+                err.kind(),
+                ErrorKind::Commit(CommitErrorKind::StaleSnapshot)
+            );
             assert!(!err.retryable());
         }
         let current = catalog.load_table(table.identifier()).await.unwrap();

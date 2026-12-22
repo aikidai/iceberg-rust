@@ -3581,6 +3581,7 @@ pub fn iceberg::transaction::ExpireSnapshotsAction::clone(&self) -> iceberg::tra
 pub struct iceberg::transaction::FastAppendAction
 impl iceberg::transaction::FastAppendAction
 pub fn iceberg::transaction::FastAppendAction::add_data_files(self, data_files: impl core::iter::traits::collect::IntoIterator<Item = iceberg::spec::DataFile>) -> Self
+pub fn iceberg::transaction::FastAppendAction::require_snapshot(self, snapshot_id: core::option::Option<i64>) -> Self
 pub fn iceberg::transaction::FastAppendAction::set_commit_uuid(self, commit_uuid: uuid::Uuid) -> Self
 pub fn iceberg::transaction::FastAppendAction::set_snapshot_properties(self, snapshot_properties: std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>) -> Self
 pub fn iceberg::transaction::FastAppendAction::with_check_duplicate(self, v: bool) -> Self
@@ -3888,6 +3889,7 @@ pub fn iceberg::writer::base_writer::position_delete_writer::PositionDeleteFileW
 pub macro iceberg::ensure_data_valid!
 #[non_exhaustive] pub enum iceberg::CommitErrorKind
 pub iceberg::CommitErrorKind::Conflict
+pub iceberg::CommitErrorKind::StaleSnapshot
 pub iceberg::CommitErrorKind::StateUnknown
 impl core::clone::Clone for iceberg::CommitErrorKind
 pub fn iceberg::CommitErrorKind::clone(&self) -> iceberg::CommitErrorKind

@@ -49,7 +49,24 @@ use crate::spec::{
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
-use crate::{Error, ErrorKind, TableRequirement, TableUpdate};
+use crate::{CommitErrorKind, Error, ErrorKind, TableRequirement, TableUpdate};
+
+/// Fails if `required`, the snapshot an action was planned against, is set and not current.
+pub(crate) fn validate_required_snapshot(
+    table: &Table,
+    required: Option<Option<i64>>,
+) -> Result<()> {
+    let current = table.metadata().current_snapshot_id();
+    match required {
+        Some(required) if required != current => Err(Error::new(
+            ErrorKind::Commit(CommitErrorKind::StaleSnapshot),
+            "The table changed after the snapshot this commit was planned against",
+        )
+        .with_context("required snapshot", format!("{required:?}"))
+        .with_context("current snapshot", format!("{current:?}"))),
+        _ => Ok(()),
+    }
+}
 
 /// Generates a positive snapshot id not already present in `table`.
 pub(crate) fn generate_snapshot_id(table: &Table) -> i64 {

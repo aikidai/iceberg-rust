@@ -74,6 +74,12 @@ pub enum CommitErrorKind {
     /// since it was loaded.
     Conflict,
 
+    /// The commit was not applied, because the snapshot it was planned against, set with
+    /// `require_snapshot`, is no longer the table's current snapshot.
+    ///
+    /// An error of this kind is never retryable. Plan the change again.
+    StaleSnapshot,
+
     /// The commit may or may not have been applied, for example because the
     /// catalog failed with a server error or the response was lost.
     ///
@@ -101,6 +107,7 @@ impl From<ErrorKind> for &'static str {
             ErrorKind::NamespaceNotFound => "NamespaceNotFound",
             ErrorKind::PreconditionFailed => "PreconditionFailed",
             ErrorKind::Commit(CommitErrorKind::Conflict) => "CommitConflict",
+            ErrorKind::Commit(CommitErrorKind::StaleSnapshot) => "CommitStaleSnapshot",
             ErrorKind::Commit(CommitErrorKind::StateUnknown) => "CommitStateUnknown",
         }
     }
