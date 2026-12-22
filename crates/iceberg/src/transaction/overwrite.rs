@@ -36,7 +36,8 @@ use crate::{Error, ErrorKind};
 /// `Append`. There is no row-filter mode, and data files committed concurrently are not checked.
 ///
 /// The commit fails with [`crate::CommitErrorKind::Conflict`], without retrying, if rows of a
-/// removed file were deleted after the snapshot that the transaction was created from.
+/// removed file were deleted, or the file itself was removed, after the snapshot that the
+/// transaction was created from.
 #[derive(Clone)]
 pub struct OverwriteAction {
     check_duplicate: bool,
@@ -87,7 +88,7 @@ impl OverwriteAction {
     /// # Errors
     ///
     /// The commit fails with [`crate::ErrorKind::DataInvalid`] for non-data files and for
-    /// paths that are not live in the current snapshot.
+    /// paths that were not live in the snapshot that the transaction was created from.
     pub fn delete_data_files(mut self, data_files: impl IntoIterator<Item = DataFile>) -> Self {
         self.deleted_data_files.extend(data_files);
         self
@@ -473,7 +474,8 @@ mod tests {
             .unwrap();
 
         let err = tx.commit(&catalog).await.err().unwrap();
-        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        let replaced = ErrorKind::Commit(CommitErrorKind::TableReplaced);
+        assert_eq!(err.kind(), replaced);
         let current = catalog.load_table(table.identifier()).await.unwrap();
         assert!(current.metadata().current_snapshot().is_none());
     }

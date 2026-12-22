@@ -57,6 +57,10 @@ pub enum ErrorKind {
     /// Iceberg table does not exist.
     TableNotFound,
 
+    /// The catalog has an entry with this name, but it does not refer to Iceberg metadata, for
+    /// example a Hive table in the Glue catalog.
+    NotIcebergTable,
+
     /// Iceberg feature is not supported.
     ///
     /// This error is returned when given iceberg feature is not supported.
@@ -79,6 +83,18 @@ pub enum CommitErrorKind {
     ///
     /// An error of this kind is never retryable. Plan the change again.
     StaleSnapshot,
+
+    /// The commit was not applied, because the table's default partition spec is no longer the
+    /// one set with `require_default_partition_spec`.
+    ///
+    /// An error of this kind is never retryable. Write the files again with the new spec.
+    PartitionSpecChanged,
+
+    /// The commit was not applied, because the name refers to another table by now, one with a
+    /// different UUID.
+    ///
+    /// An error of this kind is never retryable.
+    TableReplaced,
 
     /// The commit may or may not have been applied, for example because the
     /// catalog failed with a server error or the response was lost.
@@ -103,11 +119,16 @@ impl From<ErrorKind> for &'static str {
             ErrorKind::FeatureUnsupported => "FeatureUnsupported",
             ErrorKind::TableAlreadyExists => "TableAlreadyExists",
             ErrorKind::TableNotFound => "TableNotFound",
+            ErrorKind::NotIcebergTable => "NotIcebergTable",
             ErrorKind::NamespaceAlreadyExists => "NamespaceAlreadyExists",
             ErrorKind::NamespaceNotFound => "NamespaceNotFound",
             ErrorKind::PreconditionFailed => "PreconditionFailed",
             ErrorKind::Commit(CommitErrorKind::Conflict) => "CommitConflict",
             ErrorKind::Commit(CommitErrorKind::StaleSnapshot) => "CommitStaleSnapshot",
+            ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged) => {
+                "CommitPartitionSpecChanged"
+            }
+            ErrorKind::Commit(CommitErrorKind::TableReplaced) => "CommitTableReplaced",
             ErrorKind::Commit(CommitErrorKind::StateUnknown) => "CommitStateUnknown",
         }
     }

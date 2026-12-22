@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::catalog::MockCatalog;
 use crate::memory::MemoryCatalog;
@@ -25,7 +25,7 @@ use crate::table::Table;
 use crate::test_utils::lakehouse::LocalTable;
 use crate::transaction::{ApplyTransactionAction, Transaction};
 use crate::writer::base_writer::deletion_vector_writer::DeletionVectorWriter;
-use crate::{Catalog, CommitErrorKind, Error, ErrorKind};
+use crate::{Catalog, CommitErrorKind, Error, ErrorKind, TableCommit, TableCreation};
 
 /// What happens after the catalog applied the first update and before it reports a failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,8 +98,80 @@ async fn empty_commit(catalog: &MemoryCatalog, table: &Table) -> Table {
     tx.commit(catalog).await.unwrap()
 }
 
+/// A catalog that fails the first update without applying it, after `instead` ran, and that runs
+/// `before_retry` when the table is loaded for the next attempt.
+fn refuse_first<F, Fut, G, Gut>(
+    t: &LocalTable,
+    kind: CommitErrorKind,
+    instead: F,
+    before_retry: G,
+) -> (MockCatalog, Arc<AtomicU32>)
+where
+    F: FnOnce(LocalTable) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+    G: FnOnce(LocalTable, TableCommit) -> Gut + Send + 'static,
+    Gut: Future<Output = ()> + Send + 'static,
+{
+    let updates = Arc::new(AtomicU32::new(0));
+    let refused: Arc<Mutex<Option<TableCommit>>> = Arc::default();
+    let mut catalog = MockCatalog::new();
+    let (local, count, commit) = (t.clone(), updates.clone(), refused.clone());
+    let (mut loads, mut before_retry) = (0, Some(before_retry));
+    catalog.expect_load_table().returning_st(move |ident| {
+        let (mut local, ident) = (local.clone(), ident.clone());
+        loads += u32::from(count.load(Ordering::SeqCst) == 1);
+        let retry = (loads == 2).then(|| before_retry.take()).flatten();
+        let refused = retry.and_then(|retry| Some((retry, commit.lock().unwrap().take()?)));
+        Box::pin(async move {
+            if let Some((before_retry, refused)) = refused {
+                local.reload().await;
+                before_retry(local.clone(), refused).await;
+            }
+            local.catalog.load_table(&ident).await
+        })
+    });
+    let (local, count) = (t.clone(), updates.clone());
+    let mut instead = Some(instead);
+    catalog.expect_update_table().returning_st(move |commit| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let mut local = local.clone();
+        let Some(instead) = instead.take() else {
+            return Box::pin(async move { local.catalog.update_table(commit).await });
+        };
+        *refused.lock().unwrap() = Some(commit);
+        Box::pin(async move {
+            local.reload().await;
+            instead(local).await;
+            Err(Error::new(ErrorKind::Commit(kind), "commit failed")
+                .with_retryable(kind == CommitErrorKind::Conflict))
+        })
+    });
+    (catalog, updates)
+}
+
+async fn nothing(_: LocalTable) {}
+
+async fn nothing_before_retry(_: LocalTable, _: TableCommit) {}
+
+async fn another_commit(t: LocalTable) {
+    empty_commit(&t.catalog, &t.table).await;
+}
+
+async fn another_property(t: LocalTable) {
+    set_property(&t, "another", "x").await;
+}
+
+async fn set_property(t: &LocalTable, key: &str, value: &str) -> Table {
+    let tx = Transaction::new(&t.table);
+    let action = tx.update_table_properties();
+    let action = action.set(key.to_string(), value.to_string());
+    let tx = action.apply(tx).unwrap();
+    tx.commit(t.catalog.as_ref()).await.unwrap()
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Change {
+    AppendToV1,
     Append,
     Overwrite,
     RowDelta,
@@ -111,7 +183,8 @@ enum Change {
 }
 
 impl Change {
-    const WITH_SNAPSHOT: [Change; 4] = [
+    const WITH_SNAPSHOT: [Change; 5] = [
+        Change::AppendToV1,
         Change::Append,
         Change::Overwrite,
         Change::RowDelta,
@@ -127,6 +200,7 @@ impl Change {
     /// A table with ids 1 and 2, a transaction, and the ids after its commit.
     async fn prepare(self) -> (LocalTable, Transaction, Vec<i32>) {
         let format_version = match self {
+            Change::AppendToV1 => FormatVersion::V1,
             Change::Upgrade => FormatVersion::V2,
             _ => FormatVersion::V3,
         };
@@ -140,6 +214,10 @@ impl Change {
         let planned = t.table.metadata().current_snapshot_id();
         let tx = Transaction::new(&t.table);
         let (tx, ids) = match self {
+            Change::AppendToV1 => {
+                let action = tx.fast_append().add_data_files(new);
+                (action.apply(tx), vec![1, 2, 3])
+            }
             Change::Append => {
                 let action = tx.fast_append().add_data_files(new);
                 (action.require_snapshot(planned).apply(tx), vec![1, 2, 3])
@@ -190,6 +268,216 @@ impl Change {
         };
         (t, tx.unwrap(), ids)
     }
+
+    fn requires_snapshot(self) -> bool {
+        !matches!(
+            self,
+            Change::AppendToV1 | Change::Upgrade | Change::Properties | Change::Expiry
+        )
+    }
+
+    fn adds_snapshot(self) -> bool {
+        !matches!(
+            self,
+            Change::Upgrade | Change::Properties | Change::PartitionSpec | Change::Expiry
+        )
+    }
+
+    async fn assert_in_effect(self, t: &LocalTable, ids: &[i32], context: &str) {
+        assert_eq!(t.ids().await, ids, "{context}");
+        let metadata = t.table.metadata();
+        assert!(match self {
+            Change::Upgrade => metadata.format_version() == FormatVersion::V3,
+            Change::Properties => metadata.properties().get("k").is_some_and(|v| v == "v"),
+            Change::PartitionSpec => metadata.default_partition_spec().fields().len() == 1,
+            Change::Expiry => metadata.snapshots().len() == 1,
+            _ => true,
+        });
+    }
+}
+
+#[tokio::test]
+async fn test_commit_that_was_not_applied_is_retried() {
+    for change in Change::WITH_SNAPSHOT
+        .into_iter()
+        .chain(Change::WITHOUT_SNAPSHOT)
+    {
+        for only_property in [false, true] {
+            let context = format!("{change:?} {only_property}");
+            let (mut t, tx, ids) = change.prepare().await;
+            let instead = move |t| async move {
+                if only_property {
+                    another_property(t).await;
+                }
+            };
+            let kind = CommitErrorKind::Conflict;
+            let (catalog, updates) = refuse_first(&t, kind, instead, nothing_before_retry);
+            let committed = tx.commit(&catalog).await;
+            t.table = committed.unwrap_or_else(|e| panic!("{context}: {e}"));
+            assert_eq!(updates.load(Ordering::SeqCst), 2, "{context}");
+            change.assert_in_effect(&t, &ids, &context).await;
+            t.reload().await;
+            change.assert_in_effect(&t, &ids, &context).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_commit_that_may_still_be_applied_is_unknown() {
+    let kind = CommitErrorKind::StateUnknown;
+    for change in Change::WITH_SNAPSHOT
+        .into_iter()
+        .chain(Change::WITHOUT_SNAPSHOT)
+    {
+        let (t, tx, _) = change.prepare().await;
+        let (catalog, updates) = refuse_first(&t, kind, nothing, nothing_before_retry);
+        let err = tx.commit(&catalog).await.err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::Commit(kind), "{change:?}");
+        assert_eq!(updates.load(Ordering::SeqCst), 1);
+    }
+    for change in Change::WITH_SNAPSHOT {
+        let (t, tx, _) = change.prepare().await;
+        let (catalog, _) = refuse_first(&t, kind, another_property, nothing_before_retry);
+        let err = tx.commit(&catalog).await.err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::Commit(kind), "{change:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_commit_that_lost_to_another_is_not_unknown() {
+    for change in Change::WITH_SNAPSHOT
+        .into_iter()
+        .chain(Change::WITHOUT_SNAPSHOT)
+    {
+        for kind in [CommitErrorKind::Conflict, CommitErrorKind::StateUnknown] {
+            let context = format!("{change:?} {kind:?}");
+            let (mut t, tx, ids) = change.prepare().await;
+            let (catalog, updates) = refuse_first(&t, kind, another_commit, nothing_before_retry);
+            let result = tx.commit(&catalog).await;
+            if change.requires_snapshot() {
+                let stale = ErrorKind::Commit(CommitErrorKind::StaleSnapshot);
+                assert_eq!(result.err().unwrap().kind(), stale, "{context}");
+                assert_eq!(updates.load(Ordering::SeqCst), 1, "{context}");
+            } else {
+                t.table = result.unwrap_or_else(|e| panic!("{context}: {e}"));
+                assert_eq!(updates.load(Ordering::SeqCst), 2, "{context}");
+                change.assert_in_effect(&t, &ids, &context).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_commit_to_a_replaced_table_is_not_reported_as_success() {
+    for change in Change::WITH_SNAPSHOT
+        .into_iter()
+        .chain(Change::WITHOUT_SNAPSHOT)
+    {
+        let (t, tx, _) = change.prepare().await;
+        let replace = |t: LocalTable| async move {
+            let ident = t.table.identifier();
+            t.catalog.drop_table(ident).await.unwrap();
+            let creation = TableCreation::builder()
+                .name(ident.name().to_string())
+                .schema(t.table.metadata().current_schema().as_ref().clone())
+                .format_version(FormatVersion::V3)
+                .properties([("k".to_string(), "v".to_string())])
+                .build();
+            let namespace = ident.namespace();
+            t.catalog.create_table(namespace, creation).await.unwrap();
+        };
+        let kind = CommitErrorKind::Conflict;
+        let (catalog, updates) = refuse_first(&t, kind, replace, nothing_before_retry);
+        let err = tx.commit(&catalog).await.err().unwrap();
+        let unknown = ErrorKind::Commit(CommitErrorKind::StateUnknown);
+        assert_eq!(err.kind(), unknown, "{change:?}");
+        assert_eq!(updates.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_refused_change_without_effect_is_retried() {
+    let mut t = LocalTable::new(FormatVersion::V3).await;
+    t.table = set_property(&t, "k", "v").await;
+    let tx = Transaction::new(&t.table);
+    let action = tx.update_table_properties();
+    let action = action.set("k".to_string(), "v".to_string());
+    let tx = action.apply(tx).unwrap();
+    let kind = CommitErrorKind::Conflict;
+    let (catalog, updates) = refuse_first(&t, kind, nothing, nothing_before_retry);
+    tx.commit(&catalog).await.unwrap();
+    assert_eq!(updates.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn test_commit_applied_after_the_failure_is_found_before_the_retry() {
+    for change in Change::WITH_SNAPSHOT
+        .into_iter()
+        .chain(Change::WITHOUT_SNAPSHOT)
+    {
+        for with_writer_on_top in [false, true] {
+            let context = format!("{change:?} {with_writer_on_top}");
+            let (mut t, tx, ids) = change.prepare().await;
+            let base = t.table.metadata().snapshots().len();
+            let apply = move |mut t: LocalTable, refused| async move {
+                t.catalog.update_table(refused).await.unwrap();
+                if with_writer_on_top {
+                    t.reload().await;
+                    another_commit(t).await;
+                }
+            };
+            let kind = CommitErrorKind::Conflict;
+            let (catalog, updates) = refuse_first(&t, kind, nothing, apply);
+            let committed = tx.commit(&catalog).await;
+            t.table = committed.unwrap_or_else(|e| panic!("{context}: {e}"));
+            assert_eq!(updates.load(Ordering::SeqCst), 1, "{context}");
+            if change.adds_snapshot() || !with_writer_on_top {
+                change.assert_in_effect(&t, &ids, &context).await;
+            }
+            t.reload().await;
+            if change.adds_snapshot() {
+                let snapshots = t.table.metadata().snapshots().len();
+                let writers = 1 + usize::from(with_writer_on_top);
+                assert_eq!(snapshots, base + writers, "{context}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_committed_table_does_not_include_a_later_writer() {
+    for change in Change::WITH_SNAPSHOT {
+        for metadata_is_gone in [false, true] {
+            let (mut t, tx, ids) = change.prepare().await;
+            let apply = move |mut t: LocalTable, refused| async move {
+                t.catalog.update_table(refused).await.unwrap();
+                t.reload().await;
+                another_commit(t.clone()).await;
+                if metadata_is_gone {
+                    let ours = t.table.metadata_location().unwrap();
+                    t.table.file_io().delete(ours).await.unwrap();
+                }
+            };
+            let kind = CommitErrorKind::Conflict;
+            let (catalog, _) = refuse_first(&t, kind, nothing, apply);
+            let before = t.table.metadata().current_snapshot_id();
+            t.table = tx.commit(&catalog).await.unwrap();
+            let ours = t.table.metadata().current_snapshot().unwrap().clone();
+            assert_eq!(ours.parent_snapshot_id(), before);
+            assert!(!ours.summary().additional_properties.contains_key("by"));
+            assert_eq!(t.ids().await, ids);
+
+            let schema = t.table.metadata().current_schema().clone();
+            let new = t.write(schema, None, vec![t.batch(&[(9, "z")])]).await;
+            let tx = Transaction::new(&t.table);
+            let action = tx.overwrite().add_data_files(new);
+            let action = action.require_snapshot(Some(ours.snapshot_id()));
+            let tx = action.apply(tx).unwrap();
+            let err = tx.commit(t.catalog.as_ref()).await.err().unwrap();
+            let stale = ErrorKind::Commit(CommitErrorKind::StaleSnapshot);
+            assert_eq!(err.kind(), stale);
+        }
+    }
 }
 
 #[tokio::test]
@@ -209,7 +497,14 @@ async fn test_applied_commit_is_reported_as_success() {
                 assert_eq!(updates.load(Ordering::SeqCst), 1, "{change:?} {then:?}");
                 assert_eq!(t.ids().await, ids, "{change:?} {then:?}");
                 let current = t.catalog.load_table(t.table.identifier()).await.unwrap();
-                assert_eq!(current.metadata(), t.table.metadata());
+                if then == Then::Nothing {
+                    assert_eq!(current.metadata(), t.table.metadata());
+                } else {
+                    assert_eq!(t.ids().await, ids);
+                    let snapshot = t.table.metadata().current_snapshot().unwrap();
+                    let is_theirs = snapshot.summary().additional_properties.contains_key("by");
+                    assert_eq!(is_theirs, !change.adds_snapshot());
+                }
             }
         }
     }

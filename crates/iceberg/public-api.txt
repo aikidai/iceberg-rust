@@ -3627,7 +3627,6 @@ pub fn iceberg::transaction::RewriteFilesAction::clone(&self) -> iceberg::transa
 pub struct iceberg::transaction::RowDeltaAction
 impl iceberg::transaction::RowDeltaAction
 pub fn iceberg::transaction::RowDeltaAction::add_data_files(self, data_files: impl core::iter::traits::collect::IntoIterator<Item = iceberg::spec::DataFile>) -> Self
-pub fn iceberg::transaction::RowDeltaAction::add_delete_files(self, delete_files: impl core::iter::traits::collect::IntoIterator<Item = iceberg::spec::DataFile>) -> Self
 pub fn iceberg::transaction::RowDeltaAction::add_deletion_vectors(self, deletion_vectors: iceberg::writer::base_writer::deletion_vector_writer::DeletionVectors) -> Self
 pub fn iceberg::transaction::RowDeltaAction::require_snapshot(self, snapshot_id: core::option::Option<i64>) -> Self
 pub fn iceberg::transaction::RowDeltaAction::set_commit_uuid(self, commit_uuid: uuid::Uuid) -> Self
@@ -3947,8 +3946,10 @@ pub fn iceberg::writer::base_writer::position_delete_writer::PositionDeleteFileW
 pub macro iceberg::ensure_data_valid!
 #[non_exhaustive] pub enum iceberg::CommitErrorKind
 pub iceberg::CommitErrorKind::Conflict
+pub iceberg::CommitErrorKind::PartitionSpecChanged
 pub iceberg::CommitErrorKind::StaleSnapshot
 pub iceberg::CommitErrorKind::StateUnknown
+pub iceberg::CommitErrorKind::TableReplaced
 impl core::clone::Clone for iceberg::CommitErrorKind
 pub fn iceberg::CommitErrorKind::clone(&self) -> iceberg::CommitErrorKind
 impl core::cmp::Eq for iceberg::CommitErrorKind
@@ -3964,6 +3965,7 @@ pub iceberg::ErrorKind::DataInvalid
 pub iceberg::ErrorKind::FeatureUnsupported
 pub iceberg::ErrorKind::NamespaceAlreadyExists
 pub iceberg::ErrorKind::NamespaceNotFound
+pub iceberg::ErrorKind::NotIcebergTable
 pub iceberg::ErrorKind::PreconditionFailed
 pub iceberg::ErrorKind::TableAlreadyExists
 pub iceberg::ErrorKind::TableNotFound

@@ -91,6 +91,7 @@ use crate::spec::{PartitionSpecRef, TableProperties};
 use crate::table::Table;
 use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
+use crate::transaction::commit_outcome::Attempt;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
 pub use crate::transaction::expired_files::ExpiredSnapshots;
 pub use crate::transaction::overwrite::OverwriteAction;
@@ -104,13 +105,16 @@ pub use crate::transaction::update_properties::UpdatePropertiesAction;
 pub use crate::transaction::update_schema::UpdateSchemaAction;
 pub use crate::transaction::update_statistics::UpdateStatisticsAction;
 pub use crate::transaction::upgrade_format_version::UpgradeFormatVersionAction;
-use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate};
+use crate::{
+    Catalog, CommitErrorKind, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate,
+};
 
 /// Table transaction.
 pub struct Transaction {
     table: Table,
     actions: Vec<TransactionActionEntry>,
     required_default_spec: Option<PartitionSpecRef>,
+    pending_attempt: Option<Attempt>,
 }
 
 impl Transaction {
@@ -120,6 +124,7 @@ impl Transaction {
             table: table.clone(),
             actions: vec![],
             required_default_spec: None,
+            pending_attempt: None,
         }
     }
 
@@ -128,7 +133,8 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// The commit fails with [`ErrorKind::PreconditionFailed`] if another spec is the default.
+    /// The commit fails with [`CommitErrorKind::PartitionSpecChanged`], without retrying, if
+    /// another spec is the default.
     pub fn require_default_partition_spec(mut self) -> Self {
         self.required_default_spec = Some(self.table.metadata().default_partition_spec().clone());
         self
@@ -259,10 +265,15 @@ impl Transaction {
     /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
     /// (`Table::readonly()`), even when the transaction has no actions.
     ///
-    /// If the catalog reports a failure although it applied the commit, this returns the
-    /// committed table. If that cannot be determined, the error has the kind
-    /// [`CommitErrorKind::StateUnknown`](crate::CommitErrorKind::StateUnknown), and the files
-    /// written for the commit must not be deleted.
+    /// If the catalog reports a failure although it applied the commit, this still returns the
+    /// committed table. The current snapshot of the returned table is the last one that this
+    /// transaction added, if any, even if another writer has committed on top of it since.
+    ///
+    /// # Errors
+    ///
+    /// - [`CommitErrorKind::StateUnknown`] if it cannot be determined whether the commit was
+    ///   applied. The files written for it must not be deleted.
+    /// - [`CommitErrorKind::TableReplaced`] if the table is another one by now.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
         if self.table.readonly() {
             return Err(Error::new(
@@ -312,10 +323,17 @@ impl Transaction {
 
         if self.table.metadata().uuid() != refreshed.metadata().uuid() {
             return Err(Error::new(
-                ErrorKind::PreconditionFailed,
+                ErrorKind::Commit(CommitErrorKind::TableReplaced),
                 "The table was replaced by another table with the same name",
             )
             .with_context("table", self.table.identifier().to_string()));
+        }
+
+        // The catalog can have applied the last attempt after its failure was looked into.
+        if let Some(attempt) = &self.pending_attempt
+            && let Some(committed) = attempt.find_in(&refreshed).await?
+        {
+            return Ok(committed);
         }
 
         if self.table.metadata() != refreshed.metadata()
@@ -332,7 +350,7 @@ impl Transaction {
             // The id of a removed spec can be used again.
             if refreshed.metadata().default_partition_spec() != spec {
                 return Err(Error::new(
-                    ErrorKind::PreconditionFailed,
+                    ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged),
                     "The table's default partition spec changed after the transaction started",
                 )
                 .with_context("table", self.table.identifier().to_string()));
@@ -362,13 +380,13 @@ impl Transaction {
         let result = match catalog.update_table(table_commit).await {
             Ok(result) => result,
             Err(error) => {
-                return commit_outcome::resolve_failed_commit(
-                    catalog,
-                    &self.table,
-                    &existing_updates,
-                    error,
-                )
-                .await;
+                let attempt = Attempt {
+                    base: self.table.clone(),
+                    updates: existing_updates,
+                };
+                let (result, attempt) = attempt.resolve(catalog, error).await;
+                self.pending_attempt = attempt;
+                return result;
             }
         };
         Ok(self
@@ -935,7 +953,8 @@ mod tests {
                 .commit(&catalog)
                 .await
                 .unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::PreconditionFailed, "{error}");
+            let changed = ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged);
+            assert_eq!(error.kind(), changed, "{error}");
         }
     }
 
@@ -989,7 +1008,8 @@ mod tests {
             .commit(&catalog)
             .await
             .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::PreconditionFailed, "{error}");
+        let changed = ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged);
+        assert_eq!(error.kind(), changed, "{error}");
     }
 
     #[tokio::test]
