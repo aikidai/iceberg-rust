@@ -18,18 +18,20 @@
 //! Expires snapshots and lists the files that no remaining snapshot needs.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 
 use super::snapshot::live_files::live_entries;
-use crate::error::Result;
+use crate::Catalog;
+use crate::error::{Result, lock_error};
 use crate::spec::{ManifestFile, SnapshotRef, TableMetadata};
 use crate::table::Table;
 use crate::transaction::{
-    ApplyTransactionAction, ExpireSnapshotsAction, StatelessAction, Transaction,
+    ActionCommit, ApplyTransactionAction, ExpireSnapshotsAction, StatelessAction, Transaction,
 };
 use crate::util::available_parallelism;
-use crate::{Catalog, Error, ErrorKind};
 
 /// The result of [`ExpireSnapshotsAction::commit_and_list_files`].
 #[derive(Debug)]
@@ -47,8 +49,8 @@ impl ExpiredSnapshots {
     /// The locations of the data, delete, manifest, manifest list and statistics files that only
     /// expired snapshots used, in ascending order.
     ///
-    /// It is an error if a snapshot that was committed at the same time could not be read. The
-    /// snapshots are expired nevertheless.
+    /// It is an error if they could not be read again after the commit. The snapshots are expired
+    /// nevertheless.
     pub fn into_unreferenced_files(self) -> Result<Vec<String>> {
         self.unreferenced_files
     }
@@ -66,27 +68,44 @@ impl ExpireSnapshotsAction {
         table: &Table,
         catalog: &dyn Catalog,
     ) -> Result<ExpiredSnapshots> {
-        let before = catalog.load_table(table.identifier()).await?;
-        if before.metadata().uuid() != table.metadata().uuid() {
-            return Err(Error::new(
-                ErrorKind::PreconditionFailed,
-                "The table was replaced by another table with the same name",
-            )
-            .with_context("table", table.identifier().to_string()));
-        }
-        let updates = StatelessAction::commit(&self, &before)
-            .await?
-            .take_updates();
-        let expected = Transaction::update_table_metadata(before.clone(), &updates)?;
-        unreferenced_files(&before, &expected).await?;
-
-        let tx = Transaction::new(&before);
-        let table = self.apply(tx)?.commit(catalog).await?;
-        let unreferenced_files = unreferenced_files(&before, &table).await;
+        let base = Arc::new(Mutex::new(None));
+        let action = CheckedExpiry {
+            action: self,
+            base: base.clone(),
+        };
+        let committed = action
+            .apply(Transaction::new(table))?
+            .commit(catalog)
+            .await?;
+        let base = base.lock().map_err(lock_error)?.take();
+        let unreferenced_files = match base {
+            Some(base) => unreferenced_files(&base, &committed).await,
+            None => Ok(vec![]),
+        };
         Ok(ExpiredSnapshots {
-            table,
+            table: committed,
             unreferenced_files,
         })
+    }
+}
+
+/// Expires snapshots only if the files of each attempt's table can be listed.
+#[derive(Clone)]
+struct CheckedExpiry {
+    action: ExpireSnapshotsAction,
+    /// The table that the last attempt was planned on.
+    base: Arc<Mutex<Option<Table>>>,
+}
+
+#[async_trait]
+impl StatelessAction for CheckedExpiry {
+    async fn commit(&self, table: &Table) -> Result<ActionCommit> {
+        let mut commit = StatelessAction::commit(&self.action, table).await?;
+        let updates = commit.take_updates();
+        let expected = Transaction::update_table_metadata(table.clone(), &updates)?;
+        unreferenced_files(table, &expected).await?;
+        *self.base.lock().map_err(lock_error)? = Some(table.clone());
+        Ok(ActionCommit::new(updates, commit.take_requirements()))
     }
 }
 

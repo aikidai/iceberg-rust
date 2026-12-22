@@ -18,11 +18,21 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::spec::{FormatVersion, ManifestContentType, StatisticsFile};
+use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int32Type;
+use futures::TryStreamExt;
+
+use crate::arrow::ArrowReaderOptions;
+use crate::spec::{
+    FormatVersion, ManifestContentType, SnapshotReference, SnapshotRetention, StatisticsFile,
+};
 use crate::table::Table;
 use crate::test_utils::lakehouse::LocalTable;
-use crate::transaction::{ApplyTransactionAction, ExpiredSnapshots, Transaction};
-use crate::{Catalog, Result};
+use crate::transaction::{
+    ApplyTransactionAction, ExpireSnapshotsAction, ExpiredSnapshots, Transaction,
+};
+use crate::{Catalog, Result, TableUpdate};
 
 fn current_snapshot(t: &LocalTable) -> i64 {
     t.table.metadata().current_snapshot_id().unwrap()
@@ -62,7 +72,7 @@ fn files_on_disk(t: &LocalTable) -> BTreeSet<String> {
 }
 
 /// The files that the snapshots of `table` need, read without the code under test.
-async fn files_in_use(table: &Table) -> BTreeSet<String> {
+pub(super) async fn files_in_use(table: &Table) -> BTreeSet<String> {
     let mut files = BTreeSet::new();
     for snapshot in table.metadata().snapshots() {
         files.insert(snapshot.manifest_list().to_string());
@@ -241,4 +251,123 @@ async fn test_statistics_files_of_expired_snapshots_are_listed() {
     let listed = expired.into_unreferenced_files().unwrap();
     assert!(listed.contains(&paths[0]));
     assert!(!listed.contains(&paths[1]));
+}
+
+fn expire_old(t: &LocalTable) -> ExpireSnapshotsAction {
+    let action = Transaction::new(&t.table).expire_snapshots();
+    action.expire_older_than_ms(i64::MAX).retain_last(1)
+}
+
+#[tokio::test]
+async fn test_files_of_branches_and_tags_are_kept() {
+    let mut t = LocalTable::new(FormatVersion::V3).await;
+    let mut removed = Vec::new();
+    for (id, name) in [(1, "a tag"), (2, "a branch"), (3, "")] {
+        let file = t.append(&[(id, "v")]).await;
+        if !name.is_empty() {
+            t.set_ref(name, current_snapshot(&t), id == 1).await;
+        }
+        let tx = Transaction::new(&t.table);
+        let tx = tx
+            .overwrite()
+            .delete_data_files([file.clone()])
+            .apply(tx)
+            .unwrap();
+        t.table = tx.commit(t.catalog.as_ref()).await.unwrap();
+        removed.push(file.file_path().to_string());
+    }
+    let action = expire_old(&t);
+    let expired = action.commit_and_list_files(&t.table, t.catalog.as_ref());
+    let expired = expired.await.unwrap();
+    assert_eq!(expired.table().metadata().snapshots().len(), 3);
+    let listed = delete_listed(&mut t, expired).await;
+    let listed: Vec<bool> = removed.iter().map(|path| listed.contains(path)).collect();
+    assert_eq!(listed, vec![false, false, true]);
+    for (name, id) in [("a tag", 1), ("a branch", 2)] {
+        let scan = t.table.scan().use_ref(name).select(["id"]).build().unwrap();
+        let batches = scan.to_arrow(ArrowReaderOptions::default()).await.unwrap();
+        let batches: Vec<RecordBatch> = batches.try_collect().await.unwrap();
+        let ids = batches[0]["id"].as_primitive::<Int32Type>();
+        assert_eq!(ids.values(), &[id]);
+    }
+}
+
+#[tokio::test]
+async fn test_ref_created_during_the_expiry_keeps_its_snapshot() {
+    for is_tag in [false, true] {
+        let mut t = LocalTable::new(FormatVersion::V3).await;
+        let a = t.append(&[(1, "a")]).await;
+        let first = current_snapshot(&t);
+        let tx = Transaction::new(&t.table);
+        let tx = tx
+            .overwrite()
+            .delete_data_files([a.clone()])
+            .apply(tx)
+            .unwrap();
+        t.table = tx.commit(t.catalog.as_ref()).await.unwrap();
+        t.append(&[(2, "b")]).await;
+
+        let catalog = t.racing_catalog(move |mut t| async move {
+            t.set_ref("new", first, is_tag).await;
+        });
+        let action = expire_old(&t);
+        let expired = action.commit_and_list_files(&t.table, &catalog).await;
+        let expired = expired.unwrap();
+        let refs = &expired.table().metadata().refs;
+        assert_eq!(refs["new"].snapshot_id, first);
+        assert_eq!(expired.table().metadata().snapshots().len(), 2);
+        assert!(!delete_listed(&mut t, expired).await.contains(a.file_path()));
+    }
+}
+
+#[tokio::test]
+async fn test_ref_moved_during_the_expiry_is_not_removed() {
+    let mut t = LocalTable::new(FormatVersion::V3).await;
+    t.append(&[(1, "a")]).await;
+    let first = current_snapshot(&t);
+    t.append(&[(2, "b")]).await;
+    let second = current_snapshot(&t);
+    t.append(&[(3, "c")]).await;
+    t.update(vec![TableUpdate::SetSnapshotRef {
+        ref_name: "aged".to_string(),
+        reference: SnapshotReference::new(first, SnapshotRetention::Tag {
+            max_ref_age_ms: Some(-1),
+        }),
+    }])
+    .await;
+
+    let catalog = t.racing_catalog(move |mut t| async move {
+        t.set_ref("aged", second, true).await;
+    });
+    let expired = expire_old(&t).commit_and_list_files(&t.table, &catalog);
+    let expired = expired.await.unwrap();
+    assert_eq!(expired.table().metadata().refs["aged"].snapshot_id, second);
+    let snapshots = expired.table().metadata();
+    assert!(snapshots.snapshot_by_id(first).is_none());
+    assert!(snapshots.snapshot_by_id(second).is_some());
+    delete_listed(&mut t, expired).await;
+}
+
+#[tokio::test]
+async fn test_files_of_commits_during_the_expiry_are_listed() {
+    let mut t = LocalTable::new(FormatVersion::V3).await;
+    let a = t.append(&[(1, "a")]).await;
+    t.append(&[(2, "b")]).await;
+    let catalog = t.racing_catalog(|mut t| async move {
+        let short_lived = t.append(&[(3, "c")]).await;
+        let tx = Transaction::new(&t.table);
+        let tx = tx
+            .overwrite()
+            .delete_data_files([a, short_lived])
+            .apply(tx)
+            .unwrap();
+        tx.commit(t.catalog.as_ref()).await.unwrap();
+    });
+    let expired = expire_old(&t).commit_and_list_files(&t.table, &catalog);
+    let expired = expired.await.unwrap();
+    assert_eq!(expired.table().metadata().snapshots().len(), 1);
+    let listed = delete_listed(&mut t, expired).await;
+    let data = listed.iter().filter(|path| path.ends_with(".parquet"));
+    assert_eq!(data.count(), 2);
+    assert_eq!(t.ids().await, vec![2]);
 }

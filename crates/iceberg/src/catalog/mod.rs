@@ -734,6 +734,14 @@ impl TableUpdate {
                 reference,
             } => builder.set_ref(&ref_name, reference),
             TableUpdate::RemoveSnapshots { snapshot_ids } => {
+                // Another writer can have created or moved the ref since the removal was planned.
+                if let Some(ref_name) = builder.ref_to_any_of(&snapshot_ids) {
+                    return Err(Error::new(
+                        ErrorKind::Commit(CommitErrorKind::Conflict),
+                        format!("Cannot remove a snapshot that ref '{ref_name}' points to"),
+                    )
+                    .with_retryable(true));
+                }
                 Ok(builder.remove_snapshots(&snapshot_ids))
             }
             TableUpdate::RemoveSnapshotRef { ref_name } => Ok(builder.remove_ref(&ref_name)),
@@ -1964,6 +1972,47 @@ mod tests {
         )
         .expect("Failed to parse from serialized json");
         assert_eq!(restored, update);
+    }
+
+    #[test]
+    fn test_removing_a_snapshot_that_a_ref_points_to_is_a_retryable_conflict() {
+        let path = "/testdata/table_metadata/TableMetadataV2Valid.json";
+        let file = File::open(format!("{}{path}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let metadata: TableMetadata = serde_json::from_reader(BufReader::new(file)).unwrap();
+        let old = metadata
+            .snapshots()
+            .map(|snapshot| snapshot.snapshot_id())
+            .find(|id| Some(*id) != metadata.current_snapshot_id())
+            .unwrap();
+        let tag = TableUpdate::SetSnapshotRef {
+            ref_name: "a tag".to_string(),
+            reference: SnapshotReference::new(old, SnapshotRetention::Tag {
+                max_ref_age_ms: None,
+            }),
+        };
+        let remove_tag = TableUpdate::RemoveSnapshotRef {
+            ref_name: "a tag".to_string(),
+        };
+        let remove = |id| TableUpdate::RemoveSnapshots {
+            snapshot_ids: vec![id],
+        };
+        let apply = |updates: Vec<TableUpdate>| {
+            updates
+                .into_iter()
+                .try_fold(metadata.clone().into_builder(None), |builder, update| {
+                    update.apply(builder)
+                })
+        };
+        for refused in [vec![tag.clone(), remove(old)], vec![remove(
+            metadata.current_snapshot_id().unwrap(),
+        )]] {
+            let error = apply(refused).err().unwrap();
+            let conflict = ErrorKind::Commit(crate::CommitErrorKind::Conflict);
+            assert_eq!(error.kind(), conflict);
+            assert!(error.retryable());
+        }
+        apply(vec![remove(old)]).unwrap();
+        apply(vec![tag, remove_tag, remove(old)]).unwrap();
     }
 
     #[test]

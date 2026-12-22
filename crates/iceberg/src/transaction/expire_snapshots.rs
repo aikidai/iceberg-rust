@@ -345,9 +345,9 @@ impl StatelessAction for ExpireSnapshotsAction {
         }
         updates.extend(stats_updates);
 
-        // The ref assertion closes the race where a concurrent writer advances `main` between
-        // selection and commit, which could orphan a snapshot whose parent we are about to remove.
-        Ok(ActionCommit::new(updates, vec![
+        // Every ref takes part in the selection. A ref created since then cannot be asserted, but
+        // applying `RemoveSnapshots` fails if it points to a removed snapshot.
+        let mut requirements = vec![
             TableRequirement::UuidMatch {
                 uuid: metadata.uuid(),
             },
@@ -355,7 +355,20 @@ impl StatelessAction for ExpireSnapshotsAction {
                 r#ref: MAIN_BRANCH.to_string(),
                 snapshot_id: metadata.current_snapshot_id(),
             },
-        ]))
+        ];
+        let mut other_refs: Vec<_> = metadata
+            .refs
+            .iter()
+            .filter(|(name, _)| name.as_str() != MAIN_BRANCH)
+            .collect();
+        other_refs.sort_by_key(|(name, _)| name.as_str());
+        requirements.extend(other_refs.into_iter().map(|(name, reference)| {
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: name.clone(),
+                snapshot_id: Some(reference.snapshot_id),
+            }
+        }));
+        Ok(ActionCommit::new(updates, requirements))
     }
 }
 
