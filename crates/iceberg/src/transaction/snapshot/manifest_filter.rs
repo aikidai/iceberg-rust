@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 
 use typed_builder::TypedBuilder;
 
+use super::live_files::single_data_file;
 use super::{AttemptContext, new_manifest_writer};
 use crate::error::{Result, invalid_data};
 use crate::io::object_cache::ManifestKey;
@@ -116,15 +117,13 @@ pub(crate) struct ManifestFilterManager {
     /// same file; the action decides which it needs.
     #[builder(default)]
     fail_missing_delete_paths: bool,
-    /// Also marks `Deleted` any deletion vector whose referenced data file is
-    /// among these, as Java's `removeDanglingDeletesFor` does. Only deletion
-    /// vectors qualify: a position delete file's `referenced_data_file` is a
-    /// hint, not a guarantee of its contents. Not required to be found, unlike
-    /// `files_to_remove`. Only meaningful on the delete filter.
+    /// Also marks `Deleted` any deletion vector or position delete file that only has deletes
+    /// for one of these data files. Not required to be found, unlike `files_to_remove`. Only
+    /// meaningful on the delete filter.
     #[builder(default, setter(transform = |removed_data_files: &[DataFile]| {
         removed_data_files.iter().map(|f| f.file_path().to_string()).collect()
     }))]
-    dangling_dvs_for: HashSet<String>,
+    dangling_deletes_for: HashSet<String>,
     /// Source manifest → rewritten result.
     #[builder(default, setter(skip))]
     filtered: HashMap<ManifestKey, FilteredManifest>,
@@ -185,17 +184,15 @@ impl ManifestFilterManager {
         manifests: Vec<ManifestFile>,
     ) -> Result<Filtered> {
         debug_assert!(
-            self.dangling_dvs_for.is_empty() || self.content == ManifestContentType::Deletes,
+            self.dangling_deletes_for.is_empty() || self.content == ManifestContentType::Deletes,
             "dangling deletion vectors are only removed by the delete filter"
         );
         let format_version = ctx.format_version();
         // The delete filter must still scan when no delete file is named but a
-        // removed data file may leave a DV dangling. DVs exist from v3, so on
-        // older tables nothing can dangle.
-        let may_have_dangling_dvs =
-            !matches!(format_version, FormatVersion::V1 | FormatVersion::V2)
-                && !self.dangling_dvs_for.is_empty();
-        if self.files_to_remove.is_empty() && !may_have_dangling_dvs {
+        // removed data file may leave its deletes dangling. Deletes exist from v2.
+        let may_have_dangling_deletes =
+            format_version != FormatVersion::V1 && !self.dangling_deletes_for.is_empty();
+        if self.files_to_remove.is_empty() && !may_have_dangling_deletes {
             return Ok(Filtered::builder().manifests(manifests).build());
         }
         let to_remove: HashSet<RemovedFileIdentity> = self
@@ -326,13 +323,14 @@ impl ManifestFilterManager {
     }
 
     fn removes(&self, to_remove: &HashSet<RemovedFileIdentity>, file: &DataFile) -> Result<bool> {
-        Ok(to_remove.contains(&RemovedFileIdentity::try_of(file)?) || self.is_dangling_dv(file))
+        Ok(
+            to_remove.contains(&RemovedFileIdentity::try_of(file)?)
+                || self.is_dangling_delete(file),
+        )
     }
 
-    fn is_dangling_dv(&self, file: &DataFile) -> bool {
-        file.file_format() == DataFileFormat::Puffin
-            && file
-                .referenced_data_file()
-                .is_some_and(|data| self.dangling_dvs_for.contains(&data))
+    fn is_dangling_delete(&self, file: &DataFile) -> bool {
+        !self.dangling_deletes_for.is_empty()
+            && single_data_file(file).is_some_and(|data| self.dangling_deletes_for.contains(&data))
     }
 }

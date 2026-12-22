@@ -56,6 +56,9 @@ pub use action::*;
 mod append;
 mod expire_snapshots;
 mod overwrite;
+mod row_delta;
+#[cfg(test)]
+mod row_delta_tests;
 #[cfg(test)]
 mod row_lineage_tests;
 pub(crate) mod snapshot;
@@ -78,6 +81,8 @@ use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
 pub use crate::transaction::overwrite::OverwriteAction;
+pub use crate::transaction::row_delta::RowDeltaAction;
+use crate::transaction::snapshot::conflicts::PlannedSnapshot;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
 pub use crate::transaction::update_properties::UpdatePropertiesAction;
@@ -196,7 +201,12 @@ impl Transaction {
 
     /// Creates an overwrite action.
     pub fn overwrite(&self) -> OverwriteAction {
-        OverwriteAction::new()
+        OverwriteAction::new(PlannedSnapshot::current(&self.table))
+    }
+
+    /// Creates an action that adds data files and row-level deletes.
+    pub fn row_delta(&self) -> RowDeltaAction {
+        RowDeltaAction::new(PlannedSnapshot::current(&self.table))
     }
 
     /// Creates replace sort order action.

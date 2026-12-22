@@ -54,7 +54,7 @@ async fn replace(t: &mut LocalTable, old: Vec<DataFile>, new: Vec<DataFile>) {
         .add_data_files(new)
         .apply(tx)
         .unwrap();
-    t.table = tx.commit(&t.catalog).await.unwrap();
+    t.table = tx.commit(t.catalog.as_ref()).await.unwrap();
 }
 
 /// Sets `value` to `changed` where `id` is even, and drops ids that are multiples of five.
@@ -275,14 +275,14 @@ async fn test_append_requires_the_given_snapshot() {
 
     let stale = append(&t, &files);
     t.append(&[(2, "b")]).await;
-    let err = stale.commit(&t.catalog).await.unwrap_err();
+    let err = stale.commit(t.catalog.as_ref()).await.unwrap_err();
     assert_eq!(
         err.kind(),
         ErrorKind::Commit(CommitErrorKind::StaleSnapshot)
     );
     assert!(!err.retryable());
 
-    t.table = append(&t, &files).commit(&t.catalog).await.unwrap();
+    t.table = append(&t, &files).commit(t.catalog.as_ref()).await.unwrap();
     assert_eq!(t.ids().await, vec![1, 2]);
 }
 

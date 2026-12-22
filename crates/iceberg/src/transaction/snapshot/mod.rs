@@ -23,8 +23,8 @@
 //! Iceberg metadata and files, never select operation policy, and never cache
 //! across calls.
 
-// TODO(#1607): remove the allows once `RowDeltaAction` consumes the merging
-// producer.
+pub(crate) mod conflicts;
+pub(crate) mod live_files;
 #[allow(dead_code)]
 pub(crate) mod manifest_filter;
 #[allow(dead_code)]
@@ -327,12 +327,15 @@ fn validated_added_files<'a>(
 
 /// Writes one manifest at `path` holding `files` as `Added` entries, all of
 /// which must belong to `partition_spec_id`, and returns its manifest-list entry.
+///
+/// The files get the commit's sequence number unless `data_sequence_number` is set.
 pub(crate) async fn write_added_manifest<'a>(
     table: &Table,
     path: String,
     snapshot_id: i64,
     content: ManifestContentType,
     partition_spec_id: i32,
+    data_sequence_number: Option<i64>,
     files: impl IntoIterator<Item = &'a DataFile>,
 ) -> Result<ManifestFile> {
     let metadata = table.metadata();
@@ -352,6 +355,7 @@ pub(crate) async fn write_added_manifest<'a>(
     for file in files {
         let builder = ManifestEntry::builder()
             .status(ManifestStatus::Added)
+            .sequence_number_opt(data_sequence_number)
             .data_file(file.clone());
         let entry = if format_version == FormatVersion::V1 {
             builder.snapshot_id(snapshot_id).build()

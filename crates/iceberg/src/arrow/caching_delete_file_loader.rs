@@ -43,6 +43,8 @@ use crate::spec::{
     PartnerAccessor, PrimitiveType, Schema, SchemaRef, SchemaWithPartnerVisitor, StructType, Type,
     VariantType, visit_schema_with_partner,
 };
+use crate::table::Table;
+use crate::util::available_parallelism;
 use crate::{Error, ErrorKind, Result};
 
 /// A single composite equality-delete key: one entry per column, in the
@@ -360,6 +362,30 @@ impl CachingDeleteFileLoader {
         });
 
         rx
+    }
+
+    /// Loads position delete files and deletion vectors of `table`.
+    pub(crate) async fn load_position_deletes(
+        table: &Table,
+        mut delete_files: Vec<FileScanTaskDeleteFile>,
+    ) -> Result<DeleteFilter> {
+        let mut seen = HashSet::new();
+        delete_files
+            .retain(|file| seen.insert((file.file_path().to_string(), file.content_offset())));
+        Self::new(
+            table.file_io().clone(),
+            available_parallelism().get(),
+            table.runtime().clone(),
+        )
+        .load_deletes(&delete_files, table.current_schema_ref())
+        .await
+        .map_err(|e| {
+            Error::new(
+                ErrorKind::Unexpected,
+                "Loading position deletes was cancelled",
+            )
+            .with_source(e)
+        })?
     }
 
     async fn load_file_for_task(

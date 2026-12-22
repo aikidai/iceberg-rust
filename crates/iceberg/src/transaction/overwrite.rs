@@ -24,6 +24,7 @@ use crate::error::{Result, invalid_data};
 use crate::spec::{DataContentType, DataFile, Operation};
 use crate::table::Table;
 use crate::transaction::action::CommitStatus;
+use crate::transaction::snapshot::conflicts::PlannedSnapshot;
 use crate::transaction::snapshot::merging::{MergingIntent, MergingSnapshotProducer};
 use crate::transaction::snapshot::{validate_files_not_live, validate_required_snapshot};
 use crate::transaction::{ActionCommit, TransactionAction};
@@ -32,7 +33,10 @@ use crate::{Error, ErrorKind};
 /// Adds data files and removes listed data files by path.
 ///
 /// The operation is `Overwrite` when files are both added and removed, otherwise `Delete` or
-/// `Append`. There is no row-filter mode, and files committed concurrently are not checked.
+/// `Append`. There is no row-filter mode, and data files committed concurrently are not checked.
+///
+/// The commit fails with [`crate::CommitErrorKind::Conflict`], without retrying, if rows of a
+/// removed file were deleted after the snapshot that the transaction was created from.
 #[derive(Clone)]
 pub struct OverwriteAction {
     check_duplicate: bool,
@@ -41,11 +45,12 @@ pub struct OverwriteAction {
     added_data_files: Vec<DataFile>,
     added_paths: HashSet<String>,
     deleted_data_files: Vec<DataFile>,
+    planned: PlannedSnapshot,
     required_snapshot: Option<Option<i64>>,
 }
 
 impl OverwriteAction {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(planned: PlannedSnapshot) -> Self {
         Self {
             check_duplicate: true,
             commit_uuid: None,
@@ -53,6 +58,7 @@ impl OverwriteAction {
             added_data_files: vec![],
             added_paths: HashSet::new(),
             deleted_data_files: vec![],
+            planned,
             required_snapshot: None,
         }
     }
@@ -163,6 +169,7 @@ impl TransactionAction for OverwriteAction {
                 .added_data_files(self.added_data_files.clone())
                 .removed_data_files(self.deleted_data_files.clone())
                 .fail_missing_delete_paths(true)
+                .planned_snapshot(self.planned)
                 .build(),
         )
     }

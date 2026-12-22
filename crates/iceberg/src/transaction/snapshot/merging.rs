@@ -23,6 +23,9 @@ use std::collections::{HashMap, HashSet};
 use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
+use super::conflicts::{
+    MovedRows, PlannedSnapshot, validate_deletion_vectors, validate_no_new_deletes,
+};
 use super::manifest_filter::ManifestFilterManager;
 use super::{
     AddedManifests, AttemptContext, SnapshotCommitInput, current_manifests, generate_snapshot_id,
@@ -68,6 +71,14 @@ pub(crate) struct MergingIntent {
     /// otherwise duplicate rows) turn it on.
     #[builder(default)]
     fail_missing_delete_paths: bool,
+    /// The snapshot the action was planned against. If set, deletes that were committed after
+    /// it for the changed data files fail the commit.
+    #[builder(default, setter(strip_option))]
+    planned_snapshot: Option<PlannedSnapshot>,
+    /// Whether the added data files keep the sequence number of the planned snapshot, so that
+    /// newer equality deletes still apply to them.
+    #[builder(default)]
+    keep_sequence_number: bool,
     /// Whether the summary resets table totals (a full-table overwrite).
     #[builder(default)]
     truncate_full_table: bool,
@@ -108,6 +119,42 @@ impl MergingIntent {
 
     pub(crate) fn truncate_full_table(&self) -> bool {
         self.truncate_full_table
+    }
+
+    fn data_sequence_number(&self) -> Option<i64> {
+        self.planned_snapshot
+            .filter(|_| self.keep_sequence_number)
+            .map(|planned| planned.sequence_number())
+    }
+
+    async fn validate(&self, table: &Table, removed_data_files: &[DataFile]) -> Result<()> {
+        for file in &self.added_delete_files {
+            validate_delete_file_format(file, table.metadata().format_version())?;
+        }
+        let with_deleted_rows = validate_deletion_vectors(
+            table,
+            self.planned_snapshot,
+            &self.added_delete_files,
+            &self.removed_delete_files,
+            &self.added_data_files,
+        )
+        .await?;
+        let Some(planned) = self.planned_snapshot else {
+            return Ok(());
+        };
+        let moved_rows = if self.added_data_files.is_empty() {
+            MovedRows::None
+        } else if self.keep_sequence_number {
+            MovedRows::PlannedSequenceNumber
+        } else {
+            MovedRows::NewSequenceNumber
+        };
+        let changed: Vec<DataFile> = removed_data_files
+            .iter()
+            .chain(&with_deleted_rows)
+            .cloned()
+            .collect();
+        validate_no_new_deletes(table, planned, &changed, &self.added_data_files, moved_rows).await
     }
 }
 
@@ -154,7 +201,7 @@ impl MergingSnapshotProducer {
                 .content(ManifestContentType::Deletes)
                 .files_to_remove(intent.removed_delete_files())
                 .fail_missing_delete_paths(intent.fail_missing_delete_paths())
-                .dangling_dvs_for(intent.removed_data_files())
+                .dangling_deletes_for(intent.removed_data_files())
                 .build(),
             intent,
             snapshot_id: None,
@@ -185,6 +232,7 @@ impl MergingSnapshotProducer {
         // manifests, never the ones this producer adds.
         let data = self.data_filter.filter(&mut ctx, manifests).await?;
         let (manifests, removed_data_files) = data.into_parts();
+        self.intent.validate(table, &removed_data_files).await?;
         // TODO: also drop delete files whose data sequence number is below the
         // smallest `min_sequence_number` left in `manifests`, as Java's
         // `dropDeleteFilesOlderThan` does; they can no longer match any row.
@@ -259,9 +307,6 @@ impl MergingSnapshotProducer {
             return Ok(cached.manifests().to_vec());
         }
 
-        for file in intent.added_delete_files() {
-            validate_delete_file_format(file, format_version)?;
-        }
         let data_files_by_spec = validated_added_files(ctx.table, intent.added_data_files())?;
         let delete_files_by_spec = validated_added_files(ctx.table, intent.added_delete_files())?;
 
@@ -280,6 +325,10 @@ impl MergingSnapshotProducer {
                         ctx.snapshot_id,
                         content,
                         group.partition_spec.spec_id(),
+                        match content {
+                            ManifestContentType::Data => intent.data_sequence_number(),
+                            ManifestContentType::Deletes => None,
+                        },
                         group.data_files.iter().copied(),
                     )
                     .await?,
@@ -1402,6 +1451,7 @@ mod tests {
 
         let table = make_v3_minimal_table();
         let mut i = intent(Operation::Overwrite);
+        i.added_data_files = vec![data_file(&table, "test/d.parquet", 1)];
         i.added_delete_files = vec![
             equality_delete_file(&table, "test/eq.parquet"),
             deletion_vector(&table, "test/dv.puffin", "test/d.parquet", 4),
@@ -1429,7 +1479,10 @@ mod tests {
         let dv_b = deletion_vector(&base, "test/dvs.puffin", "test/b.parquet", 14);
 
         let mut add = intent(Operation::Overwrite);
-        add.added_data_files = vec![data_file(&base, "test/a.parquet", 1)];
+        add.added_data_files = vec![
+            data_file(&base, "test/a.parquet", 1),
+            data_file(&base, "test/b.parquet", 1),
+        ];
         add.added_delete_files = vec![dv_a.clone(), dv_b.clone()];
         let mut commit = MergingSnapshotProducer::new(add)
             .apply(&base)

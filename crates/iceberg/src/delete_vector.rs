@@ -106,6 +106,49 @@ impl DeleteVector {
         }
     }
 
+    /// The largest deleted position.
+    pub(crate) fn last(&self) -> Option<u64> {
+        self.inner.max()
+    }
+
+    /// Also marks the positions of `other` as deleted.
+    pub(crate) fn merge(&mut self, other: &DeleteVector) {
+        self.inner |= &other.inner;
+    }
+
+    /// Encodes the positions as a `deletion-vector-v1` Puffin blob, see [`Self::deserialize`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the blob would be larger than 2 GiB, the most that other readers accept.
+    pub fn serialize(&self) -> Result<Vec<u8>> {
+        let mut bitmaps: Vec<(u32, RoaringBitmap)> = self
+            .inner
+            .bitmaps()
+            .filter(|(_, bitmap)| !bitmap.is_empty())
+            .map(|(key, bitmap)| (key, bitmap.clone()))
+            .collect();
+        for (_, bitmap) in &mut bitmaps {
+            bitmap.optimize();
+        }
+        let mut blob = vec![0; DV_LENGTH_PREFIX_BYTES];
+        blob.extend_from_slice(&DV_MAGIC);
+        blob.extend_from_slice(&(bitmaps.len() as u64).to_le_bytes());
+        for (key, bitmap) in &bitmaps {
+            blob.extend_from_slice(&key.to_le_bytes());
+            bitmap.serialize_into(&mut blob).map_err(|e| {
+                Error::new(ErrorKind::Unexpected, "failed to encode a deletion vector")
+                    .with_source(e)
+            })?;
+        }
+        let body_len = i32::try_from(blob.len() - DV_LENGTH_PREFIX_BYTES)
+            .map_err(|_| invalid_data!("deletion vector is larger than 2 GiB"))?;
+        blob[..DV_LENGTH_PREFIX_BYTES].copy_from_slice(&body_len.to_be_bytes());
+        let crc = crc32fast::hash(&blob[DV_LENGTH_PREFIX_BYTES..]);
+        blob.extend_from_slice(&crc.to_be_bytes());
+        Ok(blob)
+    }
+
     /// Parses a `deletion-vector-v1` Puffin blob into a `DeleteVector`.
     ///
     /// The layout, defined by the Iceberg Puffin spec and matching Iceberg-Java's
@@ -509,6 +552,21 @@ mod tests {
     use rand::{Rng, SeedableRng};
 
     use super::*;
+
+    #[test]
+    fn test_serialize_round_trips() {
+        for vector in mixed_delete_vectors() {
+            let blob = vector.serialize().unwrap();
+            let decoded = DeleteVector::deserialize(&blob).unwrap();
+            assert!(decoded.iter().eq(vector.iter()));
+        }
+    }
+
+    #[test]
+    fn test_serialize_keeps_long_runs_small() {
+        let vector = DeleteVector::new((0..1_000_000u64).collect());
+        assert!(vector.serialize().unwrap().len() < 300);
+    }
 
     #[test]
     fn test_ranges_cover_exactly_the_deleted_positions() {

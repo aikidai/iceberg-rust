@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
-use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_cast::cast;
 use arrow_schema::DataType;
 use futures::TryStreamExt;
@@ -34,11 +34,13 @@ use crate::metadata_columns::{
     RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER, RESERVED_COL_NAME_ROW_ID,
 };
 use crate::spec::{
-    DataFile, FormatVersion, NestedField, PartitionKey, PrimitiveType, Schema, SchemaRef, Struct,
-    TableProperties, Type, UnboundPartitionSpec,
+    DataContentType, DataFile, FormatVersion, ManifestContentType, ManifestEntryRef, NestedField,
+    PartitionKey, PrimitiveType, Schema, SchemaRef, Struct, TableProperties, Type,
+    UnboundPartitionSpec,
 };
 use crate::table::Table;
 use crate::transaction::{ApplyTransactionAction, Transaction};
+use crate::writer::base_writer::position_delete_writer::position_delete_schema;
 use crate::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
 
 /// `(id, value, _row_id, _last_updated_sequence_number)`.
@@ -47,7 +49,7 @@ pub(crate) type LineageRow = (i32, String, Option<i64>, Option<i64>);
 /// A table with columns `id int, value string` and real Parquet files in a temp directory.
 pub(crate) struct LocalTable {
     pub(crate) _dir: TempDir,
-    pub(crate) catalog: MemoryCatalog,
+    pub(crate) catalog: Arc<MemoryCatalog>,
     pub(crate) table: Table,
 }
 
@@ -100,7 +102,7 @@ impl LocalTable {
             .unwrap();
         Self {
             _dir: dir,
-            catalog,
+            catalog: Arc::new(catalog),
             table,
         }
     }
@@ -154,8 +156,79 @@ impl LocalTable {
             .add_data_files(files.clone())
             .apply(tx)
             .unwrap();
-        self.table = tx.commit(&self.catalog).await.unwrap();
+        self.table = tx.commit(self.catalog.as_ref()).await.unwrap();
         files.remove(0)
+    }
+
+    /// Writes a format version 2 position delete file for `(path, position)` pairs.
+    pub(crate) async fn position_deletes(
+        &self,
+        partition: Option<Struct>,
+        deletes: &[(&str, i64)],
+    ) -> DataFile {
+        let schema = position_delete_schema();
+        let batch = RecordBatch::try_new(Arc::new(schema.as_ref().try_into().unwrap()), vec![
+            Arc::new(StringArray::from_iter_values(deletes.iter().map(|d| d.0))) as ArrayRef,
+            Arc::new(Int64Array::from_iter_values(deletes.iter().map(|d| d.1))),
+        ])
+        .unwrap();
+        let mut files = self.write(schema, partition, vec![batch]).await;
+        DataFile {
+            content: DataContentType::PositionDeletes,
+            ..files.remove(0)
+        }
+    }
+
+    /// Writes an equality delete file that deletes the rows with these ids.
+    pub(crate) async fn equality_deletes(
+        &self,
+        partition: Option<Struct>,
+        ids: &[i32],
+    ) -> DataFile {
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+            ])
+            .build()
+            .unwrap();
+        let batch = RecordBatch::try_new(Arc::new((&schema).try_into().unwrap()), vec![Arc::new(
+            Int32Array::from(ids.to_vec()),
+        )
+            as ArrayRef])
+        .unwrap();
+        let mut files = self.write(Arc::new(schema), partition, vec![batch]).await;
+        DataFile {
+            content: DataContentType::EqualityDeletes,
+            equality_ids: Some(vec![1]),
+            ..files.remove(0)
+        }
+    }
+
+    pub(crate) async fn commit_deletes(&mut self, delete_files: Vec<DataFile>) {
+        let tx = Transaction::new(&self.table);
+        let tx = tx
+            .row_delta()
+            .add_delete_files(delete_files)
+            .apply(tx)
+            .unwrap();
+        self.table = tx.commit(self.catalog.as_ref()).await.unwrap();
+    }
+
+    /// The live entries of the current snapshot's data or delete manifests.
+    pub(crate) async fn live(&self, content: ManifestContentType) -> Vec<ManifestEntryRef> {
+        let snapshot = self.table.metadata().current_snapshot().unwrap();
+        let list = self
+            .table
+            .manifest_list_reader(snapshot)
+            .load()
+            .await
+            .unwrap();
+        let mut entries = Vec::new();
+        for file in list.entries().iter().filter(|m| m.content == content) {
+            let manifest = self.table.manifest_reader().read(file).await.unwrap();
+            entries.extend(manifest.entries().iter().filter(|e| e.is_alive()).cloned());
+        }
+        entries
     }
 
     pub(crate) async fn upgrade(&mut self, format_version: FormatVersion) {
@@ -165,7 +238,7 @@ impl LocalTable {
             .set_format_version(format_version)
             .apply(tx)
             .unwrap();
-        self.table = tx.commit(&self.catalog).await.unwrap();
+        self.table = tx.commit(self.catalog.as_ref()).await.unwrap();
     }
 
     /// Scans every column plus row lineage, batches as the reader emits them.

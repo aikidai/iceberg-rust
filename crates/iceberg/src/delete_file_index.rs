@@ -54,7 +54,7 @@ enum DeleteFileIndexState {
 }
 
 #[derive(Debug)]
-struct PopulatedDeleteFileIndex {
+pub(crate) struct PopulatedDeleteFileIndex {
     global_equality_deletes: Vec<Arc<DeleteFileContext>>,
     eq_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>>,
     pos_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>>,
@@ -73,7 +73,7 @@ struct PopulatedDeleteFileIndex {
 /// file. Unequal or missing bounds mean the delete file may reference multiple
 /// data files, so no single path can be inferred. A bound that is not a string
 /// literal is treated the same way.
-fn referenced_data_file(data_file: &DataFile) -> Option<String> {
+pub(crate) fn referenced_data_file(data_file: &DataFile) -> Option<String> {
     if let Some(path) = data_file.referenced_data_file() {
         return Some(path);
     }
@@ -217,7 +217,7 @@ impl PopulatedDeleteFileIndex {
     ///    their manifest entry.
     /// 4. Equality deletes stored with an unpartitioned spec are applied as global
     ///    deletes, per the spec. All other equality deletes are indexed by partition.
-    fn new(files: Vec<DeleteFileContext>) -> Result<PopulatedDeleteFileIndex> {
+    pub(crate) fn new(files: Vec<DeleteFileContext>) -> Result<PopulatedDeleteFileIndex> {
         let mut eq_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>> =
             HashMap::default();
         let mut pos_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>> =
@@ -303,6 +303,17 @@ impl PopulatedDeleteFileIndex {
         })
     }
 
+    fn get_deletes_for_data_file(
+        &self,
+        data_file: &DataFile,
+        seq_num: Option<i64>,
+    ) -> Result<Vec<FileScanTaskDeleteFile>> {
+        self.matching_deletes(data_file, seq_num)?
+            .into_iter()
+            .map(FileScanTaskDeleteFile::try_from)
+            .collect()
+    }
+
     /// Determine all the delete files that apply to the provided `DataFile`.
     ///
     /// Fails if a matched deletion vector's partition or data sequence number is inconsistent
@@ -310,11 +321,11 @@ impl PopulatedDeleteFileIndex {
     /// spec guarantees a DV is only ever written at or after the sequence number of the data
     /// file it applies to, so either violation means the delete manifest is inconsistent, not
     /// that the DV simply doesn't apply.
-    fn get_deletes_for_data_file(
+    pub(crate) fn matching_deletes(
         &self,
         data_file: &DataFile,
         seq_num: Option<i64>,
-    ) -> Result<Vec<FileScanTaskDeleteFile>> {
+    ) -> Result<Vec<&DeleteFileContext>> {
         let mut results = vec![];
 
         for delete in self.global_equality_deletes.iter().filter(|&delete| {
@@ -323,7 +334,7 @@ impl PopulatedDeleteFileIndex {
                 .map(|seq_num| delete.manifest_entry.sequence_number() > Some(seq_num))
                 .unwrap_or_else(|| true)
         }) {
-            results.push(FileScanTaskDeleteFile::try_from(delete.as_ref())?);
+            results.push(delete.as_ref());
         }
 
         if let Some(deletes) = self.eq_deletes_by_partition.get(data_file.partition()) {
@@ -334,7 +345,7 @@ impl PopulatedDeleteFileIndex {
                     .unwrap_or_else(|| true)
                     && data_file.partition_spec_id == delete.partition_spec_id
             }) {
-                results.push(FileScanTaskDeleteFile::try_from(delete.as_ref())?);
+                results.push(delete.as_ref());
             }
         }
 
@@ -371,7 +382,7 @@ impl PopulatedDeleteFileIndex {
                     ));
                 }
             }
-            results.push(FileScanTaskDeleteFile::try_from(dv.as_ref())?);
+            results.push(dv.as_ref());
             return Ok(results);
         }
 
@@ -386,7 +397,7 @@ impl PopulatedDeleteFileIndex {
                         && data_file.partition_spec_id == delete.partition_spec_id
                 })
             {
-                results.push(FileScanTaskDeleteFile::try_from(delete.as_ref())?);
+                results.push(delete.as_ref());
             }
         }
 
@@ -403,7 +414,7 @@ impl PopulatedDeleteFileIndex {
                         .unwrap_or(true)
                 })
             {
-                results.push(FileScanTaskDeleteFile::try_from(delete.as_ref())?);
+                results.push(delete.as_ref());
             }
         }
 

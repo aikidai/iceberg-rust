@@ -165,6 +165,7 @@ impl SimpleSnapshotProducer {
                     ctx.snapshot_id,
                     ManifestContentType::Data,
                     group.partition_spec.spec_id(),
+                    None,
                     group.data_files.iter().copied(),
                 )
                 .await?,

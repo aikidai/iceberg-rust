@@ -294,6 +294,7 @@ pub fn iceberg::delete_vector::DeleteVector::is_empty(&self) -> bool
 pub fn iceberg::delete_vector::DeleteVector::iter(&self) -> iceberg::delete_vector::DeleteVectorIterator<'_>
 pub fn iceberg::delete_vector::DeleteVector::len(&self) -> u64
 pub fn iceberg::delete_vector::DeleteVector::new(roaring_treemap: roaring::treemap::RoaringTreemap) -> iceberg::delete_vector::DeleteVector
+pub fn iceberg::delete_vector::DeleteVector::serialize(&self) -> iceberg::Result<alloc::vec::Vec<u8>>
 impl core::default::Default for iceberg::delete_vector::DeleteVector
 pub fn iceberg::delete_vector::DeleteVector::default() -> iceberg::delete_vector::DeleteVector
 impl core::fmt::Debug for iceberg::delete_vector::DeleteVector
@@ -3606,6 +3607,16 @@ pub fn iceberg::transaction::ReplaceSortOrderAction::desc(self, name: &str, null
 pub fn iceberg::transaction::ReplaceSortOrderAction::desc_with_transform(self, name: &str, transform: iceberg::spec::Transform, null_order: iceberg::spec::NullOrder) -> Self
 impl core::clone::Clone for iceberg::transaction::ReplaceSortOrderAction
 pub fn iceberg::transaction::ReplaceSortOrderAction::clone(&self) -> iceberg::transaction::ReplaceSortOrderAction
+pub struct iceberg::transaction::RowDeltaAction
+impl iceberg::transaction::RowDeltaAction
+pub fn iceberg::transaction::RowDeltaAction::add_data_files(self, data_files: impl core::iter::traits::collect::IntoIterator<Item = iceberg::spec::DataFile>) -> Self
+pub fn iceberg::transaction::RowDeltaAction::add_delete_files(self, delete_files: impl core::iter::traits::collect::IntoIterator<Item = iceberg::spec::DataFile>) -> Self
+pub fn iceberg::transaction::RowDeltaAction::add_deletion_vectors(self, deletion_vectors: iceberg::writer::base_writer::deletion_vector_writer::DeletionVectors) -> Self
+pub fn iceberg::transaction::RowDeltaAction::require_snapshot(self, snapshot_id: core::option::Option<i64>) -> Self
+pub fn iceberg::transaction::RowDeltaAction::set_commit_uuid(self, commit_uuid: uuid::Uuid) -> Self
+pub fn iceberg::transaction::RowDeltaAction::set_snapshot_properties(self, snapshot_properties: std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>) -> Self
+impl core::clone::Clone for iceberg::transaction::RowDeltaAction
+pub fn iceberg::transaction::RowDeltaAction::clone(&self) -> iceberg::transaction::RowDeltaAction
 pub struct iceberg::transaction::Transaction
 impl iceberg::transaction::Transaction
 pub async fn iceberg::transaction::Transaction::commit(self, catalog: &dyn iceberg::Catalog) -> iceberg::Result<iceberg::table::Table>
@@ -3615,6 +3626,7 @@ pub fn iceberg::transaction::Transaction::new(table: &iceberg::table::Table) -> 
 pub fn iceberg::transaction::Transaction::overwrite(&self) -> iceberg::transaction::OverwriteAction
 pub fn iceberg::transaction::Transaction::replace_sort_order(&self) -> iceberg::transaction::ReplaceSortOrderAction
 pub fn iceberg::transaction::Transaction::require_default_partition_spec(self) -> Self
+pub fn iceberg::transaction::Transaction::row_delta(&self) -> iceberg::transaction::RowDeltaAction
 pub fn iceberg::transaction::Transaction::update_location(&self) -> iceberg::transaction::UpdateLocationAction
 pub fn iceberg::transaction::Transaction::update_schema(&self) -> iceberg::transaction::UpdateSchemaAction
 pub fn iceberg::transaction::Transaction::update_statistics(&self) -> iceberg::transaction::UpdateStatisticsAction
@@ -3686,6 +3698,22 @@ pub type iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder<B
 pub fn iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder<B, L, F>::build<'life0, 'async_trait>(&'life0 self, partition_key: core::option::Option<iceberg::spec::PartitionKey>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = iceberg::Result<Self::R>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 impl<B: core::fmt::Debug + iceberg::writer::file_writer::FileWriterBuilder, L: core::fmt::Debug + iceberg::writer::file_writer::location_generator::LocationGenerator, F: core::fmt::Debug + iceberg::writer::file_writer::location_generator::FileNameGenerator> core::fmt::Debug for iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder<B, L, F>
 pub fn iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder<B, L, F>::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub mod iceberg::writer::base_writer::deletion_vector_writer
+pub struct iceberg::writer::base_writer::deletion_vector_writer::DeletionVectorWriter
+impl iceberg::writer::base_writer::deletion_vector_writer::DeletionVectorWriter
+pub async fn iceberg::writer::base_writer::deletion_vector_writer::DeletionVectorWriter::close(self) -> iceberg::Result<iceberg::writer::base_writer::deletion_vector_writer::DeletionVectors>
+pub fn iceberg::writer::base_writer::deletion_vector_writer::DeletionVectorWriter::delete(&mut self, data_file_path: impl core::convert::Into<alloc::string::String>, positions: impl core::iter::traits::collect::IntoIterator<Item = u64>)
+pub fn iceberg::writer::base_writer::deletion_vector_writer::DeletionVectorWriter::new(table: &iceberg::table::Table) -> Self
+impl core::fmt::Debug for iceberg::writer::base_writer::deletion_vector_writer::DeletionVectorWriter
+pub fn iceberg::writer::base_writer::deletion_vector_writer::DeletionVectorWriter::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct iceberg::writer::base_writer::deletion_vector_writer::DeletionVectors
+impl iceberg::writer::base_writer::deletion_vector_writer::DeletionVectors
+pub fn iceberg::writer::base_writer::deletion_vector_writer::DeletionVectors::delete_files(&self) -> &[iceberg::spec::DataFile]
+pub fn iceberg::writer::base_writer::deletion_vector_writer::DeletionVectors::replaced_delete_files(&self) -> &[iceberg::spec::DataFile]
+impl core::clone::Clone for iceberg::writer::base_writer::deletion_vector_writer::DeletionVectors
+pub fn iceberg::writer::base_writer::deletion_vector_writer::DeletionVectors::clone(&self) -> iceberg::writer::base_writer::deletion_vector_writer::DeletionVectors
+impl core::fmt::Debug for iceberg::writer::base_writer::deletion_vector_writer::DeletionVectors
+pub fn iceberg::writer::base_writer::deletion_vector_writer::DeletionVectors::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub mod iceberg::writer::base_writer::equality_delete_writer
 pub struct iceberg::writer::base_writer::equality_delete_writer::EqualityDeleteFileWriter<B: iceberg::writer::file_writer::FileWriterBuilder, L: iceberg::writer::file_writer::location_generator::LocationGenerator, F: iceberg::writer::file_writer::location_generator::FileNameGenerator>
 impl<B, L, F> iceberg::writer::IcebergWriter for iceberg::writer::base_writer::equality_delete_writer::EqualityDeleteFileWriter<B, L, F> where B: iceberg::writer::file_writer::FileWriterBuilder, L: iceberg::writer::file_writer::location_generator::LocationGenerator, F: iceberg::writer::file_writer::location_generator::FileNameGenerator
