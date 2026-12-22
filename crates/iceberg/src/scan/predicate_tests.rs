@@ -23,8 +23,8 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{
-    ArrayRef, Float32Array, Float64Array, Int32Array, Int64Array, ListArray, MapArray, RecordBatch,
-    StringArray, StructArray, new_null_array,
+    ArrayRef, Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array, ListArray,
+    MapArray, RecordBatch, StringArray, StructArray, new_null_array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Schema as ArrowSchema};
@@ -314,6 +314,52 @@ async fn test_filters_at_the_limits_of_a_partitioned_column() {
             let filters = |c: &str| comparisons(c, &literals);
             assert_same_as_copy(&t.table, name, "long_copy", filters).await;
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_filters_at_the_limits_of_a_partitioned_decimal() {
+    let (precision, scale) = (9, 2);
+    let decimal = |mantissa| Datum::decimal_from_mantissa(mantissa, precision, scale).unwrap();
+    // 7 does not divide the first value that is too large, so its multiple below still fits.
+    for width in [10, 7] {
+        let fields = ["id", "value", "copy"].iter().zip(1..).map(|(name, id)| {
+            let ty = if id == 1 {
+                PrimitiveType::Int
+            } else {
+                PrimitiveType::Decimal { precision, scale }
+            };
+            NestedField::required(id, *name, Type::Primitive(ty)).into()
+        });
+        let schema = Schema::builder().with_fields(fields).build().unwrap();
+        let transform = Transform::Truncate(width);
+        let field = UnboundPartitionField::builder()
+            .source_ids(vec![2])
+            .name("part".to_string())
+            .transform(transform)
+            .build()
+            .unwrap();
+        let spec = UnboundPartitionSpec::builder().add_partition_field(field);
+        let spec = spec.unwrap().build();
+        let mut t = LocalTable::with_schema(FormatVersion::V3, schema, Some(spec)).await;
+        let function = create_transform_function(&transform).unwrap();
+        for (id, mantissa) in (0..).zip([999_999_999, 999_999_980, 5, 0, -5, -999_999_980]) {
+            let values = Decimal128Array::from(vec![mantissa]);
+            let values = values.with_precision_and_scale(precision as u8, scale as i8);
+            let values = Arc::new(values.unwrap()) as ArrayRef;
+            let batch = RecordBatch::try_new(Arc::new(arrow_schema(&t)), vec![
+                Arc::new(Int32Array::from(vec![id])) as ArrayRef,
+                values.clone(),
+                values,
+            ]);
+            let partition = function.transform_literal_result(&decimal(mantissa));
+            let partition = Literal::Primitive(partition.unwrap().literal().clone());
+            t.append_batch(Some(Struct::from_iter([Some(partition)])), batch.unwrap())
+                .await;
+        }
+        let literals = [999_999_999, 999_999_998, 5, -5, -999_999_998, -999_999_999].map(decimal);
+        let filters = |c: &str| comparisons(c, &literals);
+        assert_same_as_copy(&t.table, "value", "copy", filters).await;
     }
 }
 

@@ -25,6 +25,7 @@ use chrono::Datelike;
 use fnv::FnvHashSet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::values::decimal_utils::decimal_precision;
 use super::values::temporal::date;
 use super::{Datum, PrimitiveLiteral};
 use crate::ErrorKind;
@@ -499,7 +500,8 @@ impl Transform {
                             | Some(&PrimitiveType::Long)
                             | Some(&PrimitiveType::Decimal { .. })
                     ) {
-                        self.truncate_number_strict(name, expr, &func)
+                        let projected = self.truncate_number_strict(name, expr, &func)?;
+                        Ok(projected.filter(Self::fits_decimal_precision))
                     } else if expr.op() == PredicateOperator::StartsWith {
                         let len = match expr.literal().literal() {
                             PrimitiveLiteral::String(s) => s.len(),
@@ -559,7 +561,9 @@ impl Transform {
                     }
                 }
                 BoundPredicate::Set(expr) => {
-                    self.project_set_expr(expr, PredicateOperator::NotIn, name, &func)
+                    let projected =
+                        self.project_set_expr(expr, PredicateOperator::NotIn, name, &func)?;
+                    Ok(projected.filter(Self::fits_decimal_precision))
                 }
                 _ => Ok(None),
             },
@@ -620,10 +624,18 @@ impl Transform {
             Transform::Truncate(width) => match predicate {
                 BoundPredicate::Unary(expr) => Self::project_unary(expr.op(), name),
                 BoundPredicate::Binary(expr) => {
-                    self.project_binary_with_adjusted_boundary(name, expr, &func, Some(*width))
+                    let projected = self.project_binary_with_adjusted_boundary(
+                        name,
+                        expr,
+                        &func,
+                        Some(*width),
+                    )?;
+                    Ok(projected.filter(Self::fits_decimal_precision))
                 }
                 BoundPredicate::Set(expr) => {
-                    self.project_set_expr(expr, PredicateOperator::In, name, &func)
+                    let projected =
+                        self.project_set_expr(expr, PredicateOperator::In, name, &func)?;
+                    Ok(projected.filter(Self::fits_decimal_precision))
                 }
                 _ => Ok(None),
             },
@@ -640,6 +652,22 @@ impl Transform {
                 }
             }
             _ => Ok(None),
+        }
+    }
+
+    /// Whether `predicate` can be bound to the partition column. Next to the largest decimals of a
+    /// precision, adjusting and truncating a literal gives a value with one digit more.
+    fn fits_decimal_precision(predicate: &Predicate) -> bool {
+        let fits = |datum: &Datum| match (datum.data_type(), datum.literal()) {
+            (PrimitiveType::Decimal { precision, .. }, PrimitiveLiteral::Int128(mantissa)) => {
+                decimal_precision(*mantissa) <= *precision
+            }
+            _ => true,
+        };
+        match predicate {
+            Predicate::Binary(expr) => fits(expr.literal()),
+            Predicate::Set(expr) => expr.literals().iter().all(fits),
+            _ => true,
         }
     }
 
