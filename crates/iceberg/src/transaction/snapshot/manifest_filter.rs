@@ -301,16 +301,21 @@ impl ManifestFilterManager {
             source_metadata.schema().clone(),
             source_metadata.partition_spec().clone().into(),
         )?;
+        let mut deleted = Vec::with_capacity(removed_files.len());
         for entry in manifest.entries() {
             if !entry.is_alive() {
                 continue;
             }
             let entry = (**entry).clone();
             if self.removes(to_remove, entry.data_file())? {
-                writer.add_delete_entry(entry)?;
+                deleted.push(entry);
             } else {
                 writer.add_existing_entry(entry)?;
             }
+        }
+        // Last, so that they cannot shift the row IDs inherited by files without a first_row_id.
+        for entry in deleted {
+            writer.add_delete_entry(entry)?;
         }
         let manifest = writer.write_manifest_file().await?;
 

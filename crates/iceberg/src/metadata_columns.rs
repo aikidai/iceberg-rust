@@ -26,7 +26,8 @@ use std::sync::Arc;
 
 use once_cell::sync::Lazy;
 
-use crate::spec::{NestedField, NestedFieldRef, PrimitiveType, Type};
+use crate::error::invalid_data;
+use crate::spec::{NestedField, NestedFieldRef, PrimitiveType, Schema, Type};
 use crate::{Error, ErrorKind, Result};
 
 /// Reserved field ID for the file path (_file) column per Iceberg spec
@@ -332,6 +333,41 @@ pub fn row_id_field() -> &'static NestedFieldRef {
 /// A reference to the _last_updated_sequence_number field definition as an Iceberg NestedField
 pub fn last_updated_sequence_number_field() -> &'static NestedFieldRef {
     &LAST_UPDATED_SEQUENCE_NUMBER_FIELD
+}
+
+/// Returns `schema` with the `_row_id` and `_last_updated_sequence_number` columns appended,
+/// for writing data files that keep the lineage of rows moved out of other files.
+///
+/// Write a row's `_row_id` as scanned. Write its `_last_updated_sequence_number` as scanned if
+/// the row is unchanged, or null if it is modified.
+///
+/// # Errors
+///
+/// Fails if `schema` already has a column with one of these names.
+pub fn schema_with_row_lineage(schema: &Schema) -> Result<Schema> {
+    let lineage = [row_id_field(), last_updated_sequence_number_field()];
+    if let Some(field) = lineage
+        .iter()
+        .find(|field| schema.field_by_name(&field.name).is_some())
+    {
+        return Err(invalid_data!(
+            "Cannot add row lineage: the schema already has a column named {}",
+            field.name
+        ));
+    }
+    schema
+        .clone()
+        .into_builder()
+        .with_fields(lineage.into_iter().cloned())
+        .build()
+}
+
+/// Whether `field_id` is a column that [`schema_with_row_lineage`] adds.
+pub(crate) fn is_row_lineage_field(field_id: i32) -> bool {
+    matches!(
+        field_id,
+        RESERVED_FIELD_ID_ROW_ID | RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER
+    )
 }
 
 /// Creates the Iceberg field definition for the _partition metadata column.

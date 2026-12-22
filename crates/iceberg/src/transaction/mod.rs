@@ -56,6 +56,8 @@ pub use action::*;
 mod append;
 mod expire_snapshots;
 mod overwrite;
+#[cfg(test)]
+mod row_lineage_tests;
 pub(crate) mod snapshot;
 mod sort_order;
 mod update_location;

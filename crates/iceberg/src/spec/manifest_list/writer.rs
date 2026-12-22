@@ -258,8 +258,16 @@ impl ManifestListWriter {
                             require_row_counts_in_manifest(manifest)?;
                         manifest.first_row_id = Some(writer_next_row_id);
 
+                        // Readers may count the deleted entries of a pre-v3 manifest when they
+                        // assign row IDs, so the reserved range has to cover them.
+                        let deleted_rows_count = if manifest.added_snapshot_id == self.snapshot_id {
+                            0
+                        } else {
+                            manifest.deleted_rows_count.unwrap_or(0)
+                        };
                         self.next_row_id = writer_next_row_id
-                        .checked_add(existing_rows_count)
+                        .checked_add(deleted_rows_count)
+                        .and_then(|sum| sum.checked_add(existing_rows_count))
                         .and_then(|sum| sum.checked_add(added_rows_count))
                         .filter(|next_row_id| *next_row_id <= MAX_NEXT_ROW_ID)
                         .ok_or_else(|| {
