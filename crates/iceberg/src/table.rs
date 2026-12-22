@@ -231,6 +231,12 @@ impl Table {
         self
     }
 
+    /// For metadata that was not read from a file.
+    pub(crate) fn without_metadata_location(mut self) -> Self {
+        self.metadata_location = None;
+        self
+    }
+
     /// Returns a TableBuilder to build a table
     pub fn builder() -> TableBuilder {
         TableBuilder::new()

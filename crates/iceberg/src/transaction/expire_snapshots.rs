@@ -31,8 +31,7 @@ use crate::{Error, Result, TableRequirement, TableUpdate};
 /// A transaction action that removes snapshots from table metadata.
 ///
 /// This only rewrites metadata; the now-unreferenced data and metadata files are left untouched.
-/// Physical file cleanup is the responsibility of a higher-level maintenance operation built on
-/// top of this action.
+/// [`commit_and_list_files`](Self::commit_and_list_files) lists the files that can be deleted.
 ///
 /// Selection follows Java `RemoveSnapshots`:
 /// - Explicit ids ([`expire_snapshot_ids`](Self::expire_snapshot_ids)) and age-based expiry are
@@ -346,9 +345,7 @@ impl StatelessAction for ExpireSnapshotsAction {
         }
         updates.extend(stats_updates);
 
-        // The ref assertion closes the race where a concurrent writer advances `main` between
-        // selection and commit, which could orphan a snapshot whose parent we are about to remove.
-        Ok(ActionCommit::new(updates, vec![
+        let mut requirements = vec![
             TableRequirement::UuidMatch {
                 uuid: metadata.uuid(),
             },
@@ -356,7 +353,22 @@ impl StatelessAction for ExpireSnapshotsAction {
                 r#ref: MAIN_BRANCH.to_string(),
                 snapshot_id: metadata.current_snapshot_id(),
             },
-        ]))
+        ];
+        let mut other_refs: Vec<_> = metadata
+            .refs
+            .iter()
+            .filter(|(name, _)| name.as_str() != MAIN_BRANCH)
+            .collect();
+        other_refs.sort_by_key(|(name, _)| name.as_str());
+        requirements.extend(other_refs.into_iter().map(|(name, reference)| {
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: name.clone(),
+                snapshot_id: Some(reference.snapshot_id),
+            }
+        }));
+        // Ref retention and table properties take part in the selection, and no requirement
+        // covers them.
+        Ok(ActionCommit::new(updates, requirements).requiring_base_metadata())
     }
 }
 

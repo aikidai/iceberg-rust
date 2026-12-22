@@ -23,7 +23,7 @@ use std::str::FromStr;
 
 use crate::error::invalid_data;
 use crate::metadata_columns::{
-    RESERVED_FIELD_ID_DELETE_FILE_PATH, RESERVED_FIELD_ID_DELETE_FILE_POS,
+    RESERVED_FIELD_ID_DELETE_FILE_PATH, RESERVED_FIELD_ID_DELETE_FILE_POS, is_row_lineage_field,
 };
 use crate::spec::{Schema, TableProperties};
 use crate::{Error, Result};
@@ -182,6 +182,10 @@ impl MetricsModes {
 
     /// The mode of the column with the given field id.
     pub(crate) fn mode(&self, field_id: i32) -> MetricsMode {
+        // A stored null is inherited on read, so metrics of the stored values would be wrong.
+        if is_row_lineage_field(field_id) {
+            return MetricsMode::None;
+        }
         self.column_modes
             .get(&field_id)
             .copied()

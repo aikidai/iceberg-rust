@@ -296,6 +296,18 @@ impl PartialOrd for Datum {
     }
 }
 
+/// Writes the stored number of a date or time that has no calendar representation.
+fn write_or_raw(
+    f: &mut Formatter<'_>,
+    value: Option<impl Display>,
+    raw: &impl Display,
+) -> std::fmt::Result {
+    match value {
+        Some(value) => write!(f, "{value}"),
+        None => write!(f, "{raw}"),
+    }
+}
+
 impl Display for Datum {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match (&self.r#type, &self.literal) {
@@ -315,16 +327,16 @@ impl Display for Datum {
             (_, PrimitiveLiteral::Float(val)) => write!(f, "{val}"),
             (_, PrimitiveLiteral::Double(val)) => write!(f, "{val}"),
             (PrimitiveType::Date, PrimitiveLiteral::Int(val)) => {
-                write!(f, "{}", date::days_to_date(*val))
+                write_or_raw(f, date::days_to_date(*val), val)
             }
             (PrimitiveType::Time, PrimitiveLiteral::Long(val)) => {
-                write!(f, "{}", time::microseconds_to_time(*val))
+                write_or_raw(f, time::microseconds_to_time(*val), val)
             }
             (PrimitiveType::Timestamp, PrimitiveLiteral::Long(val)) => {
-                write!(f, "{}", timestamp::microseconds_to_datetime(*val))
+                write_or_raw(f, timestamp::microseconds_to_datetime(*val), val)
             }
             (PrimitiveType::Timestamptz, PrimitiveLiteral::Long(val)) => {
-                write!(f, "{}", timestamptz::microseconds_to_datetimetz(*val))
+                write_or_raw(f, timestamptz::microseconds_to_datetimetz(*val), val)
             }
             (PrimitiveType::TimestampNs, PrimitiveLiteral::Long(val)) => {
                 write!(f, "{}", timestamp::nanoseconds_to_datetime(*val))
@@ -1132,7 +1144,9 @@ impl Datum {
     }
 
     fn f64_to_f32(val: f64) -> Datum {
-        if val > f32::MAX as f64 {
+        if val.is_infinite() {
+            Datum::float(val as f32)
+        } else if val > f32::MAX as f64 {
             Datum::new(PrimitiveType::Float, PrimitiveLiteral::AboveMax)
         } else if val < (f32::MIN as f64) {
             Datum::new(PrimitiveType::Float, PrimitiveLiteral::BelowMin)

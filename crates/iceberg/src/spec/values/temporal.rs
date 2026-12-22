@@ -30,11 +30,14 @@ pub(crate) mod date {
         .num_days() as i32
     }
 
-    pub(crate) fn days_to_date(days: i32) -> NaiveDate {
-        // This shouldn't fail until the year 262000
-        (DateTime::UNIX_EPOCH + TimeDelta::try_days(days as i64).unwrap())
-            .naive_utc()
-            .date()
+    /// `None` if the year is outside roughly -262143 to 262142.
+    pub(crate) fn days_to_date(days: i32) -> Option<NaiveDate> {
+        let since_epoch = TimeDelta::try_days(days.into())?;
+        Some(
+            DateTime::UNIX_EPOCH
+                .checked_add_signed(since_epoch)?
+                .date_naive(),
+        )
     }
 
     /// Returns unix epoch.
@@ -75,10 +78,12 @@ pub(crate) mod time {
         .unwrap()
     }
 
-    pub(crate) fn microseconds_to_time(micros: i64) -> NaiveTime {
-        let (secs, rem) = (micros / 1_000_000, micros % 1_000_000);
+    /// `None` if `micros` is not within one day.
+    pub(crate) fn microseconds_to_time(micros: i64) -> Option<NaiveTime> {
+        let secs = u32::try_from(micros.div_euclid(1_000_000)).ok()?;
+        let nanos = micros.rem_euclid(1_000_000) as u32 * 1_000;
 
-        NaiveTime::from_num_seconds_from_midnight_opt(secs as u32, rem as u32 * 1_000).unwrap()
+        NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
     }
 }
 
@@ -89,9 +94,9 @@ pub(crate) mod timestamp {
         time.and_utc().timestamp_micros()
     }
 
-    pub(crate) fn microseconds_to_datetime(micros: i64) -> NaiveDateTime {
-        // This shouldn't fail until the year 262000
-        DateTime::from_timestamp_micros(micros).unwrap().naive_utc()
+    /// `None` if the year is outside roughly -262143 to 262142.
+    pub(crate) fn microseconds_to_datetime(micros: i64) -> Option<NaiveDateTime> {
+        DateTime::from_timestamp_micros(micros).map(|time| time.naive_utc())
     }
 
     pub(crate) fn nanoseconds_to_datetime(nanos: i64) -> NaiveDateTime {
@@ -112,12 +117,9 @@ pub(crate) mod timestamptz {
         time.timestamp_micros()
     }
 
-    pub(crate) fn microseconds_to_datetimetz(micros: i64) -> DateTime<Utc> {
-        // Returns None only outside chrono's range (~year -262144 to +262142);
-        // unreachable for any realistic Iceberg timestamp.
-        DateTime::from_timestamp_micros(micros).expect(
-            "timestamp micros outside chrono's representable range (~year -262144..+262142)",
-        )
+    /// `None` if the year is outside roughly -262143 to 262142.
+    pub(crate) fn microseconds_to_datetimetz(micros: i64) -> Option<DateTime<Utc>> {
+        DateTime::from_timestamp_micros(micros)
     }
 
     pub(crate) fn nanoseconds_to_datetimetz(nanos: i64) -> DateTime<Utc> {

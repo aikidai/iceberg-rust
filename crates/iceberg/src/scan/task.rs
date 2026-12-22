@@ -24,6 +24,9 @@ use typed_builder::TypedBuilder;
 
 use crate::error::invalid_data;
 use crate::expr::BoundPredicate;
+use crate::metadata_columns::{
+    RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER, RESERVED_FIELD_ID_ROW_ID,
+};
 use crate::spec::{
     DataContentType, DataFile, DataFileFormat, Datum, ManifestEntryRef, NameMapping, PartitionSpec,
     PartitionSpecRef, PrimitiveType, Schema, SchemaRef, SortOrderRef, Struct, StructType,
@@ -233,6 +236,14 @@ impl FileScanTask {
     /// application is unaffected.
     pub(crate) fn clear_predicate(&mut self) {
         self.predicate = None;
+    }
+
+    /// Projects the row lineage columns after the already projected ones.
+    pub(crate) fn project_row_lineage(&mut self) {
+        self.project_field_ids.extend([
+            RESERVED_FIELD_ID_ROW_ID,
+            RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER,
+        ]);
     }
 
     /// Returns the delete files that may need to be applied to the data file.

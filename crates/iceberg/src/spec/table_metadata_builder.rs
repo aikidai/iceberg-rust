@@ -469,9 +469,10 @@ impl TableMetadataBuilder {
 
                 added_rows = Some(added_rows_count);
             } else {
-                return Err(invalid_data!(
+                // A concurrent commit can have upgraded the table.
+                return Err(stale_snapshot(format!(
                     "Cannot add a snapshot: first-row-id is null. first-row-id must be set for format version >= {MIN_FORMAT_VERSION_ROW_LINEAGE}",
-                ));
+                )));
             }
         }
 
@@ -576,6 +577,16 @@ impl TableMetadataBuilder {
         }
 
         self
+    }
+
+    pub(crate) fn ref_to_any_of(&self, snapshot_ids: &[i64]) -> Option<&str> {
+        let current = self.metadata.current_snapshot_id;
+        if current.is_some_and(|id| snapshot_ids.contains(&id)) {
+            return Some(MAIN_BRANCH);
+        }
+        let mut refs = self.metadata.refs.iter();
+        refs.find(|(_, reference)| snapshot_ids.contains(&reference.snapshot_id))
+            .map(|(name, _)| name.as_str())
     }
 
     /// Set a reference to a snapshot.
@@ -955,6 +966,13 @@ impl TableMetadataBuilder {
                 .flat_map(|spec| spec.fields()),
         );
 
+        // In format version 1, a removed field stays in the spec as void and keeps its ID.
+        let mut used_field_ids: HashSet<i32> = unbound_spec
+            .fields
+            .iter()
+            .filter_map(|field| field.field_id())
+            .collect();
+
         // Create new fields with reused field IDs where possible
         let fields = unbound_spec
             .fields
@@ -963,6 +981,7 @@ impl TableMetadataBuilder {
                 if field.field_id().is_none()
                     && let Some(&existing_field_id) =
                         equivalent_field_ids.get(&(field.source_ids().to_vec(), field.transform()))
+                    && used_field_ids.insert(existing_field_id)
                 {
                     field.with_field_id(existing_field_id)
                 } else {

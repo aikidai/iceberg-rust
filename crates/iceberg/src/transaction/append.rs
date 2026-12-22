@@ -25,7 +25,7 @@ use crate::spec::{DataContentType, DataFile};
 use crate::table::Table;
 use crate::transaction::action::CommitStatus;
 use crate::transaction::snapshot::simple::{AppendIntent, SimpleSnapshotProducer};
-use crate::transaction::snapshot::validate_files_not_live;
+use crate::transaction::snapshot::{validate_files_not_live, validate_required_snapshot};
 use crate::transaction::{ActionCommit, TransactionAction};
 use crate::{Error, ErrorKind};
 
@@ -40,6 +40,7 @@ pub struct FastAppendAction {
     added_data_files: Vec<DataFile>,
     /// Paths already in `added_data_files`.
     added_paths: HashSet<String>,
+    required_snapshot: Option<Option<i64>>,
 }
 
 impl FastAppendAction {
@@ -50,6 +51,7 @@ impl FastAppendAction {
             snapshot_properties: HashMap::default(),
             added_data_files: vec![],
             added_paths: HashSet::new(),
+            required_snapshot: None,
         }
     }
 
@@ -70,6 +72,17 @@ impl FastAppendAction {
                 self.added_data_files.push(data_file);
             }
         }
+        self
+    }
+
+    /// Require `snapshot_id` to still be the table's current snapshot, `None` for no snapshot.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails with [`crate::CommitErrorKind::StaleSnapshot`], without retrying, if
+    /// another snapshot is current.
+    pub fn require_snapshot(mut self, snapshot_id: Option<i64>) -> Self {
+        self.required_snapshot = Some(snapshot_id);
         self
     }
 
@@ -129,6 +142,7 @@ impl TransactionAction for FastAppendAction {
         table: &Table,
     ) -> Result<ActionCommit> {
         self.validate()?;
+        validate_required_snapshot(table, self.required_snapshot)?;
         if self.check_duplicate {
             validate_files_not_live(table, &self.added_data_files).await?;
         }

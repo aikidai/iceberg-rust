@@ -23,6 +23,8 @@
 
 mod delete_vector;
 mod encryption;
+pub(crate) mod faulty_storage;
+pub(crate) mod lakehouse;
 mod manifest;
 mod record_batch;
 mod runtime;

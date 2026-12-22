@@ -57,6 +57,10 @@ pub enum ErrorKind {
     /// Iceberg table does not exist.
     TableNotFound,
 
+    /// The catalog has an entry with this name, but it does not refer to Iceberg metadata, for
+    /// example a Hive table in the Glue catalog.
+    NotIcebergTable,
+
     /// Iceberg feature is not supported.
     ///
     /// This error is returned when given iceberg feature is not supported.
@@ -73,6 +77,24 @@ pub enum CommitErrorKind {
     /// The commit was not applied, for example because the table changed
     /// since it was loaded.
     Conflict,
+
+    /// The commit was not applied, because the snapshot it was planned against, set with
+    /// `require_snapshot`, is no longer the table's current snapshot.
+    ///
+    /// An error of this kind is never retryable. Plan the change again.
+    StaleSnapshot,
+
+    /// The commit was not applied, because the table's default partition spec is no longer the
+    /// one set with `require_default_partition_spec`.
+    ///
+    /// An error of this kind is never retryable. Write the files again with the new spec.
+    PartitionSpecChanged,
+
+    /// The commit was not applied, because the name refers to another table by now, one with a
+    /// different UUID.
+    ///
+    /// An error of this kind is never retryable.
+    TableReplaced,
 
     /// The commit may or may not have been applied, for example because the
     /// catalog failed with a server error or the response was lost.
@@ -97,10 +119,16 @@ impl From<ErrorKind> for &'static str {
             ErrorKind::FeatureUnsupported => "FeatureUnsupported",
             ErrorKind::TableAlreadyExists => "TableAlreadyExists",
             ErrorKind::TableNotFound => "TableNotFound",
+            ErrorKind::NotIcebergTable => "NotIcebergTable",
             ErrorKind::NamespaceAlreadyExists => "NamespaceAlreadyExists",
             ErrorKind::NamespaceNotFound => "NamespaceNotFound",
             ErrorKind::PreconditionFailed => "PreconditionFailed",
             ErrorKind::Commit(CommitErrorKind::Conflict) => "CommitConflict",
+            ErrorKind::Commit(CommitErrorKind::StaleSnapshot) => "CommitStaleSnapshot",
+            ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged) => {
+                "CommitPartitionSpecChanged"
+            }
+            ErrorKind::Commit(CommitErrorKind::TableReplaced) => "CommitTableReplaced",
             ErrorKind::Commit(CommitErrorKind::StateUnknown) => "CommitStateUnknown",
         }
     }
@@ -158,6 +186,7 @@ pub struct Error {
     backtrace: Backtrace,
 
     retryable: bool,
+    before_commit_request: bool,
 }
 
 impl Display for Error {
@@ -251,7 +280,26 @@ impl Error {
             backtrace: Backtrace::capture(),
 
             retryable: false,
+            before_commit_request: false,
         }
+    }
+
+    /// Marks an error as raised before the catalog was asked to commit.
+    pub(crate) fn raised_before_commit_request(mut self) -> Self {
+        self.before_commit_request = true;
+        self
+    }
+
+    pub(crate) fn is_before_commit_request(&self) -> bool {
+        self.before_commit_request
+    }
+
+    /// Copies the error for another task that waits for the same result.
+    pub(crate) fn duplicate(&self) -> Self {
+        let mut copy = Error::new(self.kind, self.message.clone()).with_retryable(self.retryable);
+        copy.context = self.context.clone();
+        copy.source = self.source.as_ref().map(|src| anyhow::anyhow!("{src:#}"));
+        copy
     }
 
     /// Set retryable of the error.

@@ -35,6 +35,10 @@
 //! spec, and they stay unsorted since no sort order is applied. An opt-in
 //! promote-to-current-schema rewrite is left for follow-up work.
 //!
+//! On a format version 3 table, batches also carry `_row_id` and
+//! `_last_updated_sequence_number`. A rewriter must keep `_row_id` and set
+//! `_last_updated_sequence_number` to null for every row it modifies.
+//!
 //! The result carries data files only. A commit adapter consuming these file
 //! lists may remove position delete files and deletion vectors only when they
 //! exclusively reference removed data files. Equality delete files must be
@@ -82,8 +86,9 @@ pub use rewriter::{CowBatchRewrite, CowBatchRewriter};
 
 use crate::arrow::ArrowReaderOptions;
 use crate::expr::Predicate;
+use crate::metadata_columns::schema_with_row_lineage;
 use crate::scan::FileScanTaskStream;
-use crate::spec::{DataFile, PartitionKey};
+use crate::spec::{DataFile, FormatVersion, PartitionKey};
 use crate::table::Table;
 use crate::{Error, ErrorKind, Result};
 
@@ -224,10 +229,12 @@ impl<'a> CowRewriteBuilder<'a> {
             ..CowRewriteResult::default()
         };
 
+        let keeps_row_lineage = self.table.metadata().format_version() >= FormatVersion::V3;
+
         for file in files {
             let CowRewriteFile {
                 old_data_file,
-                scan_task,
+                mut scan_task,
             } = file;
             // Schema the rows are read in (the planned snapshot's schema). The
             // replacement files must be written with this schema so that batches
@@ -235,7 +242,12 @@ impl<'a> CowRewriteBuilder<'a> {
             // the snapshot the source files belong to. This preserves the older
             // schema in replacement files rather than promoting them to the
             // table's current schema during this rewrite.
-            let write_schema = scan_task.schema_ref();
+            let write_schema = if keeps_row_lineage {
+                scan_task.project_row_lineage();
+                Arc::new(schema_with_row_lineage(scan_task.schema())?)
+            } else {
+                scan_task.schema_ref()
+            };
             let has_delete_files = !scan_task.deletes().is_empty();
 
             // Batches produced before the first changed batch. They are buffered

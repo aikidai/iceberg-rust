@@ -594,9 +594,14 @@ impl StatelessAction for UpdateSchemaAction {
             }
         }
 
-        let requirements = vec![TableRequirement::CurrentSchemaIdMatch {
-            current_schema_id: base_schema.schema_id(),
-        }];
+        let requirements = vec![
+            TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: base_schema.schema_id(),
+            },
+            TableRequirement::LastAssignedFieldIdMatch {
+                last_assigned_field_id: table.metadata().last_column_id(),
+            },
+        ];
 
         Ok(ActionCommit::new(updates, requirements))
     }
@@ -824,10 +829,14 @@ mod tests {
         assert_eq!(updates[1], TableUpdate::SetCurrentSchema { schema_id: -1 });
 
         // Verify requirement.
-        assert_eq!(requirements.len(), 1);
-        assert_eq!(requirements[0], TableRequirement::CurrentSchemaIdMatch {
-            current_schema_id: table.metadata().current_schema().schema_id()
-        });
+        assert_eq!(requirements, vec![
+            TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: table.metadata().current_schema().schema_id()
+            },
+            TableRequirement::LastAssignedFieldIdMatch {
+                last_assigned_field_id: 3
+            },
+        ]);
     }
 
     #[tokio::test]

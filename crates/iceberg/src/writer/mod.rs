@@ -387,6 +387,8 @@
 pub mod base_writer;
 pub mod file_writer;
 pub mod partitioning;
+#[cfg(test)]
+mod v3_types_tests;
 
 use arrow_array::RecordBatch;
 

@@ -54,11 +54,30 @@ mod action;
 
 pub use action::*;
 mod append;
+mod commit_outcome;
 mod expire_snapshots;
+mod expired_files;
+#[cfg(test)]
+mod expired_files_tests;
+#[cfg(test)]
+mod history_tests;
+#[cfg(test)]
+mod lost_response_tests;
 mod overwrite;
+mod rewrite_files;
+#[cfg(test)]
+mod rewrite_files_tests;
+mod row_delta;
+#[cfg(test)]
+mod row_delta_tests;
+#[cfg(test)]
+mod row_lineage_tests;
 pub(crate) mod snapshot;
 mod sort_order;
 mod update_location;
+mod update_partition_spec;
+#[cfg(test)]
+mod update_partition_spec_tests;
 mod update_properties;
 mod update_schema;
 mod update_statistics;
@@ -70,25 +89,34 @@ use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWi
 pub use update_schema::AddColumn;
 
 use crate::error::Result;
-use crate::spec::{PartitionSpecRef, TableProperties};
+use crate::spec::{PartitionSpecRef, TableMetadata, TableProperties};
 use crate::table::Table;
 use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
+use crate::transaction::commit_outcome::Attempt;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
+pub use crate::transaction::expired_files::ExpiredSnapshots;
 pub use crate::transaction::overwrite::OverwriteAction;
+pub use crate::transaction::rewrite_files::RewriteFilesAction;
+pub use crate::transaction::row_delta::RowDeltaAction;
+use crate::transaction::snapshot::conflicts::PlannedSnapshot;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
+pub use crate::transaction::update_partition_spec::UpdatePartitionSpecAction;
 pub use crate::transaction::update_properties::UpdatePropertiesAction;
 pub use crate::transaction::update_schema::UpdateSchemaAction;
 pub use crate::transaction::update_statistics::UpdateStatisticsAction;
 pub use crate::transaction::upgrade_format_version::UpgradeFormatVersionAction;
-use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate};
+use crate::{
+    Catalog, CommitErrorKind, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate,
+};
 
 /// Table transaction.
 pub struct Transaction {
     table: Table,
     actions: Vec<TransactionActionEntry>,
     required_default_spec: Option<PartitionSpecRef>,
+    pending_attempt: Option<Attempt>,
 }
 
 impl Transaction {
@@ -98,6 +126,7 @@ impl Transaction {
             table: table.clone(),
             actions: vec![],
             required_default_spec: None,
+            pending_attempt: None,
         }
     }
 
@@ -106,22 +135,27 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// The commit fails with [`ErrorKind::PreconditionFailed`] if another spec is the default.
+    /// The commit fails with [`CommitErrorKind::PartitionSpecChanged`], without retrying, if
+    /// another spec is the default.
     pub fn require_default_partition_spec(mut self) -> Self {
         self.required_default_spec = Some(self.table.metadata().default_partition_spec().clone());
         self
     }
 
     pub(crate) fn update_table_metadata(table: Table, updates: &[TableUpdate]) -> Result<Table> {
-        let mut metadata_builder = table.metadata().clone().into_builder(None);
-        for update in updates {
-            metadata_builder = update.clone().apply(metadata_builder)?;
-        }
+        let metadata = Self::updated_metadata(table.metadata(), updates)?;
+        table.into_builder().metadata(metadata).build()
+    }
 
-        table
-            .into_builder()
-            .metadata(metadata_builder.build()?.metadata)
-            .build()
+    fn updated_metadata(
+        metadata: &TableMetadata,
+        updates: &[TableUpdate],
+    ) -> Result<TableMetadata> {
+        let mut builder = metadata.clone().into_builder(None);
+        for update in updates {
+            builder = update.clone().apply(builder)?;
+        }
+        Ok(builder.build()?.metadata)
     }
 
     /// Applies an [`ActionCommit`] to the given [`Table`], returning a new [`Table`] with updated metadata.
@@ -194,7 +228,22 @@ impl Transaction {
 
     /// Creates an overwrite action.
     pub fn overwrite(&self) -> OverwriteAction {
-        OverwriteAction::new()
+        OverwriteAction::new(PlannedSnapshot::current(&self.table))
+    }
+
+    /// Creates an action that adds data files and row-level deletes.
+    pub fn row_delta(&self) -> RowDeltaAction {
+        RowDeltaAction::new(PlannedSnapshot::current(&self.table))
+    }
+
+    /// Creates an action that replaces data files with others that hold the same rows.
+    pub fn rewrite_files(&self) -> RewriteFilesAction {
+        RewriteFilesAction::new(PlannedSnapshot::current(&self.table))
+    }
+
+    /// Creates an action that changes the default partition spec.
+    pub fn update_partition_spec(&self) -> UpdatePartitionSpecAction {
+        UpdatePartitionSpecAction::new()
     }
 
     /// Creates replace sort order action.
@@ -221,6 +270,18 @@ impl Transaction {
     ///
     /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
     /// (`Table::readonly()`), even when the transaction has no actions.
+    ///
+    /// If the catalog reports a failure although it applied the commit, this still returns the
+    /// committed table. The current snapshot of the returned table is the last one that this
+    /// transaction added, if any, even if another writer has committed on top of it since.
+    ///
+    /// # Errors
+    ///
+    /// - [`CommitErrorKind::StateUnknown`] if it cannot be determined whether the commit was
+    ///   applied. The files written for it must not be deleted.
+    /// - [`CommitErrorKind::TableReplaced`] if the table is another one by now.
+    /// - [`ErrorKind::FeatureUnsupported`] if the catalog cannot make sure that the table did not
+    ///   change since the commit was planned, and the commit needs that. Expiring snapshots does.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
         if self.table.readonly() {
             return Err(Error::new(
@@ -266,14 +327,31 @@ impl Transaction {
     }
 
     async fn do_commit(&mut self, catalog: &dyn Catalog) -> Result<Table> {
-        let refreshed = catalog.load_table(self.table.identifier()).await?;
+        let refreshed = match (
+            catalog.load_table(self.table.identifier()).await,
+            &self.pending_attempt,
+        ) {
+            (Ok(refreshed), _) => refreshed,
+            (Err(error), None) => return Err(error),
+            (Err(error), Some(attempt)) => return Err(attempt.unknown_after_reload(error)),
+        };
 
         if self.table.metadata().uuid() != refreshed.metadata().uuid() {
+            if let Some(attempt) = &self.pending_attempt {
+                return Err(attempt.unknown(commit_outcome::REPLACED));
+            }
             return Err(Error::new(
-                ErrorKind::PreconditionFailed,
+                ErrorKind::Commit(CommitErrorKind::TableReplaced),
                 "The table was replaced by another table with the same name",
             )
             .with_context("table", self.table.identifier().to_string()));
+        }
+
+        // The catalog can have applied the last attempt after its failure was looked into.
+        if let Some(attempt) = &self.pending_attempt
+            && let Some(committed) = attempt.find_in(&refreshed).await?
+        {
+            return Ok(committed);
         }
 
         if self.table.metadata() != refreshed.metadata()
@@ -285,12 +363,15 @@ impl Transaction {
 
         let mut current_table = self.table.clone();
         let mut existing_updates: Vec<TableUpdate> = vec![];
-        let mut existing_requirements: Vec<TableRequirement> = vec![];
+        let mut existing_requirements = vec![TableRequirement::UuidMatch {
+            uuid: self.table.metadata().uuid(),
+        }];
+        let mut requires_base_metadata = false;
         if let Some(spec) = &self.required_default_spec {
             // The id of a removed spec can be used again.
             if refreshed.metadata().default_partition_spec() != spec {
                 return Err(Error::new(
-                    ErrorKind::PreconditionFailed,
+                    ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged),
                     "The table's default partition spec changed after the transaction started",
                 )
                 .with_context("table", self.table.identifier().to_string()));
@@ -302,6 +383,7 @@ impl Transaction {
 
         for entry in self.actions.iter_mut() {
             let action_commit = entry.commit(&current_table).await?;
+            requires_base_metadata |= action_commit.requires_base_metadata();
             // apply action commit to current_table
             current_table = Self::apply(
                 current_table,
@@ -311,13 +393,34 @@ impl Transaction {
             )?;
         }
 
+        if requires_base_metadata {
+            self.table.metadata_location_result()?;
+        }
         let table_commit = TableCommit::builder()
             .ident(self.table.identifier().to_owned())
-            .updates(existing_updates)
+            .updates(existing_updates.clone())
             .requirements(existing_requirements)
+            .base_metadata_location(self.table.metadata_location().map(str::to_string))
+            .requires_base_metadata(requires_base_metadata)
             .build();
 
-        let result = catalog.update_table(table_commit).await?;
+        let result = match catalog.update_table(table_commit).await {
+            Ok(result) => result,
+            Err(error) => {
+                if !error.is_before_commit_request() {
+                    self.pending_attempt = Some(Attempt {
+                        base: self.table.clone(),
+                        updates: existing_updates,
+                    });
+                }
+                let Some(attempt) = self.pending_attempt.take() else {
+                    return Err(error);
+                };
+                let (result, attempt) = attempt.resolve(catalog, error).await;
+                self.pending_attempt = attempt;
+                return result;
+            }
+        };
         Ok(self
             .table
             .clone()
@@ -882,7 +985,8 @@ mod tests {
                 .commit(&catalog)
                 .await
                 .unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::PreconditionFailed, "{error}");
+            let changed = ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged);
+            assert_eq!(error.kind(), changed, "{error}");
         }
     }
 
@@ -936,7 +1040,8 @@ mod tests {
             .commit(&catalog)
             .await
             .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::PreconditionFailed, "{error}");
+        let changed = ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged);
+        assert_eq!(error.kind(), changed, "{error}");
     }
 
     #[tokio::test]
@@ -1141,7 +1246,7 @@ mod test_row_lineage {
         // Check written manifest for first_row_id
         let manifest_list = table.manifest_list_reader(snapshot).load().await.unwrap();
         assert_eq!(manifest_list.entries().len(), 2);
-        let manifest_file = &manifest_list.entries()[1];
+        let manifest_file = &manifest_list.entries()[0];
         assert_eq!(manifest_file.first_row_id, Some(30));
     }
 

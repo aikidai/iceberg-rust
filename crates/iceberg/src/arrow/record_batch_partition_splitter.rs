@@ -26,7 +26,7 @@ use super::arrow_struct_to_literal;
 use super::partition_value_calculator::PartitionValueCalculator;
 use crate::Result;
 use crate::error::invalid_data;
-use crate::spec::{Literal, PartitionKey, PartitionSpecRef, SchemaRef, StructType};
+use crate::spec::{Literal, PartitionKey, PartitionSpecRef, SchemaRef, Struct, StructType};
 
 /// Column name for the projected partition values struct
 pub const PROJECTED_PARTITION_VALUE_COLUMN: &str = "_partition";
@@ -118,6 +118,8 @@ impl RecordBatchPartitionSplitter {
     }
 
     /// Split the record batch into multiple record batches based on the partition spec.
+    ///
+    /// The partitions are in the order in which they first appear in `batch`.
     pub fn split(&self, batch: &RecordBatch) -> Result<Vec<(PartitionKey, RecordBatch)>> {
         let partition_structs = if let Some(calculator) = &self.calculator {
             // Compute partition values from source columns using calculator
@@ -169,17 +171,19 @@ impl RecordBatchPartitionSplitter {
         };
 
         // Group the batch by row value.
-        let mut group_ids = HashMap::new();
-        partition_structs
-            .into_iter()
-            .enumerate()
-            .for_each(|(row_id, row)| {
-                group_ids.entry(row).or_insert(vec![]).push(row_id);
+        let mut group_ids: HashMap<&Struct, usize> = HashMap::new();
+        let mut groups: Vec<(&Struct, Vec<usize>)> = Vec::new();
+        for (row_id, row) in partition_structs.iter().enumerate() {
+            let group_id = *group_ids.entry(row).or_insert_with(|| {
+                groups.push((row, vec![]));
+                groups.len() - 1
             });
+            groups[group_id].1.push(row_id);
+        }
 
         // Partition the batch with same partition partition_values
-        let mut partition_batches = Vec::with_capacity(group_ids.len());
-        for (row, row_ids) in group_ids.into_iter() {
+        let mut partition_batches = Vec::with_capacity(groups.len());
+        for (row, row_ids) in groups {
             // generate the bool filter array from column_ids
             let filter_array: BooleanArray = {
                 let mut builder = BooleanBufferBuilder::new(batch.num_rows());
@@ -194,7 +198,7 @@ impl RecordBatchPartitionSplitter {
             let partition_key = PartitionKey::new(
                 self.partition_spec.as_ref().clone(),
                 self.schema.clone(),
-                row,
+                row.clone(),
             );
 
             // filter the RecordBatch
@@ -216,9 +220,10 @@ mod tests {
     use super::*;
     use crate::arrow::schema_to_arrow_schema;
     use crate::spec::{
-        NestedField, PartitionSpecBuilder, PrimitiveLiteral, Schema, Struct, Transform, Type,
-        UnboundPartitionField,
+        FormatVersion, NestedField, PartitionSpecBuilder, PrimitiveLiteral, Schema, Transform,
+        Type, UnboundPartitionField,
     };
+    use crate::test_utils::lakehouse::LocalTable;
 
     #[test]
     fn test_record_batch_partition_split() {
@@ -546,5 +551,23 @@ mod tests {
             (Struct::from_iter([Some(Literal::double(-0.0))]), vec![1, 3]),
             (Struct::from_iter([Some(Literal::double(0.0))]), vec![2]),
         ]);
+    }
+
+    #[tokio::test]
+    async fn test_partitions_are_in_the_order_of_their_first_row() {
+        let t = LocalTable::with_spec(FormatVersion::V2, Some(LocalTable::by_id())).await;
+        let ids = [7, 3, 9, 3, 1, 8, 7, 2, 6, 0, 5, 4, 0];
+        let batch = t.batch(&ids.map(|id| (id, "v")));
+        let metadata = t.table.metadata();
+        let splitter = RecordBatchPartitionSplitter::try_new_with_computed_values(
+            metadata.current_schema().clone(),
+            metadata.default_partition_spec().clone(),
+        )
+        .unwrap();
+        let partitions = splitter.split(&batch).unwrap();
+        let partitions: Vec<_> = partitions.iter().map(|(key, _)| key.data()).collect();
+        let expected =
+            [7, 3, 9, 1, 8, 2, 6, 0, 5, 4].map(|id| Struct::from_iter([Some(Literal::int(id))]));
+        assert_eq!(partitions, expected.iter().collect::<Vec<_>>());
     }
 }

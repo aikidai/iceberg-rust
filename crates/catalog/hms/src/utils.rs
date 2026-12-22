@@ -253,7 +253,7 @@ pub(crate) fn get_metadata_location(parameters: &BTreeMap<String, String>) -> Re
     match parameters.get(METADATA_LOCATION) {
         Some(location) => Ok(location.clone()),
         None => Err(Error::new(
-            ErrorKind::DataInvalid,
+            ErrorKind::NotIcebergTable,
             format!("No '{METADATA_LOCATION}' set on table"),
         )),
     }
@@ -345,7 +345,8 @@ mod tests {
         let result_missing_key = get_metadata_location(&params_missing_key);
 
         assert_eq!(result_valid, "my_location");
-        assert!(result_missing_key.is_err());
+        let kind = result_missing_key.unwrap_err().kind();
+        assert_eq!(kind, ErrorKind::NotIcebergTable);
 
         Ok(())
     }
