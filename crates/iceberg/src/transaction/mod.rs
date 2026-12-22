@@ -60,6 +60,8 @@ mod expired_files;
 #[cfg(test)]
 mod expired_files_tests;
 #[cfg(test)]
+mod history_tests;
+#[cfg(test)]
 mod lost_response_tests;
 mod overwrite;
 mod rewrite_files;
