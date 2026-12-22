@@ -410,6 +410,26 @@ async fn test_refused_change_without_effect_is_retried() {
 }
 
 #[tokio::test]
+async fn test_refused_commit_is_retried_after_a_rollback() {
+    let mut t = LocalTable::new(FormatVersion::V3).await;
+    t.append(&[(1, "a")]).await;
+    let first = t.table.metadata().current_snapshot_id().unwrap();
+    t.append(&[(2, "b")]).await;
+    let schema = t.table.metadata().current_schema().clone();
+    let new = t.write(schema, None, vec![t.batch(&[(3, "c")])]).await;
+    let tx = Transaction::new(&t.table);
+    let tx = tx.fast_append().add_data_files(new).apply(tx).unwrap();
+    let roll_back = move |mut t: LocalTable| async move {
+        t.set_ref("main", first, false).await;
+    };
+    let kind = CommitErrorKind::Conflict;
+    let (catalog, updates) = refuse_first(&t, kind, roll_back, nothing_before_retry);
+    t.table = tx.commit(&catalog).await.unwrap();
+    assert_eq!(updates.load(Ordering::SeqCst), 2);
+    assert_eq!(t.ids().await, vec![1, 3]);
+}
+
+#[tokio::test]
 async fn test_commit_applied_after_the_failure_is_found_before_the_retry() {
     for change in Change::WITH_SNAPSHOT
         .into_iter()
