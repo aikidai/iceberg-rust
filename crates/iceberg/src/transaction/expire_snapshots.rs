@@ -31,8 +31,7 @@ use crate::{Error, Result, TableRequirement, TableUpdate};
 /// A transaction action that removes snapshots from table metadata.
 ///
 /// This only rewrites metadata; the now-unreferenced data and metadata files are left untouched.
-/// Physical file cleanup is the responsibility of a higher-level maintenance operation built on
-/// top of this action.
+/// [`commit_and_list_files`](Self::commit_and_list_files) lists the files that can be deleted.
 ///
 /// Selection follows Java `RemoveSnapshots`:
 /// - Explicit ids ([`expire_snapshot_ids`](Self::expire_snapshot_ids)) and age-based expiry are

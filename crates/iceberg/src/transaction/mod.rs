@@ -56,6 +56,9 @@ pub use action::*;
 mod append;
 mod commit_outcome;
 mod expire_snapshots;
+mod expired_files;
+#[cfg(test)]
+mod expired_files_tests;
 #[cfg(test)]
 mod lost_response_tests;
 mod overwrite;
@@ -89,6 +92,7 @@ use crate::table::Table;
 use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
+pub use crate::transaction::expired_files::ExpiredSnapshots;
 pub use crate::transaction::overwrite::OverwriteAction;
 pub use crate::transaction::rewrite_files::RewriteFilesAction;
 pub use crate::transaction::row_delta::RowDeltaAction;

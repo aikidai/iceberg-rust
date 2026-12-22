@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::catalog::MockCatalog;
 use crate::memory::MemoryCatalog;
-use crate::spec::FormatVersion;
+use crate::spec::{FormatVersion, Transform};
 use crate::table::Table;
 use crate::test_utils::lakehouse::LocalTable;
 use crate::transaction::{ApplyTransactionAction, Transaction};
@@ -103,13 +103,26 @@ enum Change {
     Append,
     Overwrite,
     RowDelta,
+    Rewrite,
     Upgrade,
     Properties,
+    PartitionSpec,
+    Expiry,
 }
 
 impl Change {
-    const WITH_SNAPSHOT: [Change; 3] = [Change::Append, Change::Overwrite, Change::RowDelta];
-    const WITHOUT_SNAPSHOT: [Change; 2] = [Change::Upgrade, Change::Properties];
+    const WITH_SNAPSHOT: [Change; 4] = [
+        Change::Append,
+        Change::Overwrite,
+        Change::RowDelta,
+        Change::Rewrite,
+    ];
+    const WITHOUT_SNAPSHOT: [Change; 4] = [
+        Change::Upgrade,
+        Change::Properties,
+        Change::PartitionSpec,
+        Change::Expiry,
+    ];
 
     /// A table with ids 1 and 2, a transaction, and the ids after its commit.
     async fn prepare(self) -> (LocalTable, Transaction, Vec<i32>) {
@@ -118,6 +131,9 @@ impl Change {
             _ => FormatVersion::V3,
         };
         let mut t = LocalTable::new(format_version).await;
+        if matches!(self, Change::Expiry) {
+            t.table = empty_commit(&t.catalog, &t.table).await;
+        }
         let old = t.append(&[(1, "a"), (2, "b")]).await;
         let schema = t.table.metadata().current_schema().clone();
         let new = t.write(schema, None, vec![t.batch(&[(3, "c")])]).await;
@@ -140,6 +156,26 @@ impl Change {
                     .add_data_files(new)
                     .add_deletion_vectors(writer.close().await.unwrap());
                 (action.require_snapshot(planned).apply(tx), vec![2, 3])
+            }
+            Change::Rewrite => {
+                let schema = t.table.metadata().current_schema().clone();
+                let new = t
+                    .write(schema, None, vec![t.batch(&[(1, "a"), (2, "b")])])
+                    .await;
+                let action = tx
+                    .rewrite_files()
+                    .add_data_files(new)
+                    .delete_data_files([old]);
+                (action.require_snapshot(planned).apply(tx), vec![1, 2])
+            }
+            Change::PartitionSpec => {
+                let action = tx.update_partition_spec();
+                let action = action.add_field("bucket", "id", Transform::Bucket(4));
+                (action.require_snapshot(planned).apply(tx), vec![1, 2])
+            }
+            Change::Expiry => {
+                let action = tx.expire_snapshots().expire_older_than_ms(i64::MAX);
+                (action.retain_last(1).apply(tx), vec![1, 2])
             }
             Change::Upgrade => {
                 let action = tx.upgrade_table_version();
@@ -205,5 +241,33 @@ async fn test_undetermined_commit_is_reported_as_unknown() {
         let err = tx.commit(&catalog).await.err().unwrap();
         assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::StateUnknown));
         assert_eq!(updates.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_expiry_lists_files_only_after_a_confirmed_commit() {
+    for (then, listed) in [
+        (Then::Nothing, true),
+        (Then::AnotherCommit, true),
+        (Then::CatalogIsUnreachable, false),
+    ] {
+        let (t, _, _) = Change::Expiry.prepare().await;
+        let first = t.table.metadata().history()[0].snapshot_id;
+        let first = t.table.metadata().snapshot_by_id(first).unwrap();
+        let (catalog, _) = lose_response(&t, then, CommitErrorKind::Conflict);
+        let action = Transaction::new(&t.table).expire_snapshots();
+        let result = action
+            .expire_older_than_ms(i64::MAX)
+            .retain_last(1)
+            .commit_and_list_files(&t.table, &catalog)
+            .await;
+        if listed {
+            assert_eq!(result.unwrap().into_unreferenced_files().unwrap(), vec![
+                first.manifest_list().to_string()
+            ]);
+        } else {
+            let err = result.err().unwrap();
+            assert_eq!(err.kind(), ErrorKind::Commit(CommitErrorKind::StateUnknown));
+        }
     }
 }

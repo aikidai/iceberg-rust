@@ -3575,12 +3575,19 @@ impl iceberg::transaction::AddColumn
 pub fn iceberg::transaction::AddColumn::builder() -> AddColumnBuilder<((), (), (), (), (), (), ())>
 pub struct iceberg::transaction::ExpireSnapshotsAction
 impl iceberg::transaction::ExpireSnapshotsAction
+pub async fn iceberg::transaction::ExpireSnapshotsAction::commit_and_list_files(self, table: &iceberg::table::Table, catalog: &dyn iceberg::Catalog) -> iceberg::Result<iceberg::transaction::ExpiredSnapshots>
 impl iceberg::transaction::ExpireSnapshotsAction
 pub fn iceberg::transaction::ExpireSnapshotsAction::expire_older_than_ms(self, older_than_ms: i64) -> Self
 pub fn iceberg::transaction::ExpireSnapshotsAction::expire_snapshot_ids(self, snapshot_ids: impl core::iter::traits::collect::IntoIterator<Item = i64>) -> Self
 pub fn iceberg::transaction::ExpireSnapshotsAction::retain_last(self, retain_last: usize) -> Self
 impl core::clone::Clone for iceberg::transaction::ExpireSnapshotsAction
 pub fn iceberg::transaction::ExpireSnapshotsAction::clone(&self) -> iceberg::transaction::ExpireSnapshotsAction
+pub struct iceberg::transaction::ExpiredSnapshots
+impl iceberg::transaction::ExpiredSnapshots
+pub fn iceberg::transaction::ExpiredSnapshots::into_unreferenced_files(self) -> iceberg::Result<alloc::vec::Vec<alloc::string::String>>
+pub fn iceberg::transaction::ExpiredSnapshots::table(&self) -> &iceberg::table::Table
+impl core::fmt::Debug for iceberg::transaction::ExpiredSnapshots
+pub fn iceberg::transaction::ExpiredSnapshots::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct iceberg::transaction::FastAppendAction
 impl iceberg::transaction::FastAppendAction
 pub fn iceberg::transaction::FastAppendAction::add_data_files(self, data_files: impl core::iter::traits::collect::IntoIterator<Item = iceberg::spec::DataFile>) -> Self
