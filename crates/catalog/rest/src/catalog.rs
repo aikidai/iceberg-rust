@@ -5860,13 +5860,20 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let uri = format!("http://{}", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
+        std::thread::spawn(move || {
+            let mut listener = Some(listener);
+            let mut loads = 0;
+            while let Some(open) = &listener {
+                let (mut stream, _) = open.accept().unwrap();
                 let mut request = vec![0; 1 << 16];
                 let length = stream.read(&mut request).unwrap();
                 let request = String::from_utf8_lossy(&request[..length]).to_string();
                 let is_commit = request.starts_with("POST");
+                loads += usize::from(request.contains("/tables/") && !is_commit);
+                // The transaction loads the table again before it commits.
+                if response == Response::NotSent && loads == 2 {
+                    listener = None;
+                }
                 if is_commit && response == Response::AppliedAndLost {
                     table["metadata"]["properties"]["key"] = json!("value");
                     table["metadata-location"] = json!("s3://warehouse/00002.metadata.json");
@@ -5885,9 +5892,6 @@ mod tests {
                     "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {length}\r\n\r\n{body}"
                 )
                 .unwrap();
-                if response == Response::NotSent && !request.contains("/v1/config") {
-                    break;
-                }
             }
         });
 
@@ -5907,9 +5911,6 @@ mod tests {
         let action = tx.update_table_properties();
         let action = action.set("key".to_string(), "value".to_string());
         let tx = action.apply(tx).unwrap();
-        if response == Response::NotSent {
-            server.join().unwrap();
-        }
         let result = tx.commit(&catalog).await;
         assert_eq!(result.err().map(|error| error.kind()), expected);
     }
