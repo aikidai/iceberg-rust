@@ -705,6 +705,10 @@ impl Transform {
 
         if let Some(boundary) = Self::adjust_boundary(op, datum)? {
             let transformed_projection = func.transform_literal_result(&boundary)?;
+            // Truncating a value close to the lowest one wraps to a high value.
+            if width.is_some() && transformed_projection > boundary {
+                return Ok(None);
+            }
 
             let adjusted_projection =
                 self.adjust_time_projection(op, datum, &transformed_projection);
@@ -778,58 +782,16 @@ impl Transform {
     /// `StartsWith`, `NotStartsWith`), the original datum is returned
     /// unmodified.
     fn adjust_boundary(op: &PredicateOperator, datum: &Datum) -> Result<Option<Datum>> {
-        let adjusted_boundary = match op {
-            PredicateOperator::LessThan => match (datum.data_type(), datum.literal()) {
-                (PrimitiveType::Int, PrimitiveLiteral::Int(v)) => Some(Datum::int(v - 1)),
-                (PrimitiveType::Long, PrimitiveLiteral::Long(v)) => Some(Datum::long(v - 1)),
-                (PrimitiveType::Decimal { .. }, PrimitiveLiteral::Int128(_)) => {
-                    Some(Self::try_decrement_number(datum)?)
-                }
-                (PrimitiveType::Date, PrimitiveLiteral::Int(v)) => Some(Datum::date(v - 1)),
-                (PrimitiveType::Timestamp, PrimitiveLiteral::Long(v)) => {
-                    Some(Datum::timestamp_micros(v - 1))
-                }
-                (PrimitiveType::Timestamptz, PrimitiveLiteral::Long(v)) => {
-                    Some(Datum::timestamptz_micros(v - 1))
-                }
-                (PrimitiveType::TimestampNs, PrimitiveLiteral::Long(v)) => {
-                    Some(Datum::timestamp_nanos(v - 1))
-                }
-                (PrimitiveType::TimestamptzNs, PrimitiveLiteral::Long(v)) => {
-                    Some(Datum::timestamptz_nanos(v - 1))
-                }
-                _ => Some(datum.to_owned()),
-            },
-            PredicateOperator::GreaterThan => match (datum.data_type(), datum.literal()) {
-                (PrimitiveType::Int, PrimitiveLiteral::Int(v)) => Some(Datum::int(v + 1)),
-                (PrimitiveType::Long, PrimitiveLiteral::Long(v)) => Some(Datum::long(v + 1)),
-                (PrimitiveType::Decimal { .. }, PrimitiveLiteral::Int128(_)) => {
-                    Some(Self::try_increment_number(datum)?)
-                }
-                (PrimitiveType::Date, PrimitiveLiteral::Int(v)) => Some(Datum::date(v + 1)),
-                (PrimitiveType::Timestamp, PrimitiveLiteral::Long(v)) => {
-                    Some(Datum::timestamp_micros(v + 1))
-                }
-                (PrimitiveType::Timestamptz, PrimitiveLiteral::Long(v)) => {
-                    Some(Datum::timestamptz_micros(v + 1))
-                }
-                (PrimitiveType::TimestampNs, PrimitiveLiteral::Long(v)) => {
-                    Some(Datum::timestamp_nanos(v + 1))
-                }
-                (PrimitiveType::TimestamptzNs, PrimitiveLiteral::Long(v)) => {
-                    Some(Datum::timestamptz_nanos(v + 1))
-                }
-                _ => Some(datum.to_owned()),
-            },
+        Ok(match op {
+            PredicateOperator::LessThan => Self::adjacent_number(datum, -1)?,
+            PredicateOperator::GreaterThan => Self::adjacent_number(datum, 1)?,
             PredicateOperator::Eq
             | PredicateOperator::LessThanOrEq
             | PredicateOperator::GreaterThanOrEq
             | PredicateOperator::StartsWith
             | PredicateOperator::NotStartsWith => Some(datum.to_owned()),
             _ => None,
-        };
-
-        Ok(adjusted_boundary)
+        })
     }
 
     /// Adjusts the comparison operator based on the specified datum and an
@@ -946,80 +908,33 @@ impl Transform {
         None
     }
 
-    // Increment for Int, Long, Decimal, Date, Timestamp
-    // Ignore other types
-    #[inline]
-    fn try_increment_number(datum: &Datum) -> Result<Datum> {
-        match (datum.data_type(), datum.literal()) {
-            (PrimitiveType::Int, PrimitiveLiteral::Int(v)) => Ok(Datum::int(v + 1)),
-            (PrimitiveType::Long, PrimitiveLiteral::Long(v)) => Ok(Datum::long(v + 1)),
-            (PrimitiveType::Decimal { .. }, PrimitiveLiteral::Int128(v)) => {
-                datum.with_decimal_mantissa(v + 1)
-            }
-            (PrimitiveType::Date, PrimitiveLiteral::Int(v)) => Ok(Datum::date(v + 1)),
+    /// Moves a whole number, date or timestamp by `step`. Returns other values as they are, and
+    /// `None` if there is no such value.
+    fn adjacent_number(datum: &Datum, step: i8) -> Result<Option<Datum>> {
+        let int = |v: &i32| v.checked_add(step.into());
+        let long = |v: &i64| v.checked_add(step.into());
+        Ok(match (datum.data_type(), datum.literal()) {
+            (PrimitiveType::Int, PrimitiveLiteral::Int(v)) => int(v).map(Datum::int),
+            (PrimitiveType::Long, PrimitiveLiteral::Long(v)) => long(v).map(Datum::long),
+            (PrimitiveType::Decimal { .. }, PrimitiveLiteral::Int128(v)) => v
+                .checked_add(step.into())
+                .map(|v| datum.with_decimal_mantissa(v))
+                .transpose()?,
+            (PrimitiveType::Date, PrimitiveLiteral::Int(v)) => int(v).map(Datum::date),
             (PrimitiveType::Timestamp, PrimitiveLiteral::Long(v)) => {
-                Ok(Datum::timestamp_micros(v + 1))
+                long(v).map(Datum::timestamp_micros)
             }
             (PrimitiveType::TimestampNs, PrimitiveLiteral::Long(v)) => {
-                Ok(Datum::timestamp_nanos(v + 1))
+                long(v).map(Datum::timestamp_nanos)
             }
             (PrimitiveType::Timestamptz, PrimitiveLiteral::Long(v)) => {
-                Ok(Datum::timestamptz_micros(v + 1))
+                long(v).map(Datum::timestamptz_micros)
             }
             (PrimitiveType::TimestamptzNs, PrimitiveLiteral::Long(v)) => {
-                Ok(Datum::timestamptz_nanos(v + 1))
+                long(v).map(Datum::timestamptz_nanos)
             }
-            (PrimitiveType::Int, _)
-            | (PrimitiveType::Long, _)
-            | (PrimitiveType::Decimal { .. }, _)
-            | (PrimitiveType::Date, _)
-            | (PrimitiveType::Timestamp, _) => Err(Error::new(
-                ErrorKind::Unexpected,
-                format!(
-                    "Unsupported literal increment for type: {:?}",
-                    datum.data_type()
-                ),
-            )),
-            _ => Ok(datum.to_owned()),
-        }
-    }
-
-    // Decrement for Int, Long, Decimal, Date, Timestamp
-    // Ignore other types
-    #[inline]
-    fn try_decrement_number(datum: &Datum) -> Result<Datum> {
-        match (datum.data_type(), datum.literal()) {
-            (PrimitiveType::Int, PrimitiveLiteral::Int(v)) => Ok(Datum::int(v - 1)),
-            (PrimitiveType::Long, PrimitiveLiteral::Long(v)) => Ok(Datum::long(v - 1)),
-            (PrimitiveType::Decimal { .. }, PrimitiveLiteral::Int128(v)) => {
-                datum.with_decimal_mantissa(v - 1)
-            }
-            (PrimitiveType::Date, PrimitiveLiteral::Int(v)) => Ok(Datum::date(v - 1)),
-            (PrimitiveType::Timestamp, PrimitiveLiteral::Long(v)) => {
-                Ok(Datum::timestamp_micros(v - 1))
-            }
-            (PrimitiveType::TimestampNs, PrimitiveLiteral::Long(v)) => {
-                Ok(Datum::timestamp_nanos(v - 1))
-            }
-            (PrimitiveType::Timestamptz, PrimitiveLiteral::Long(v)) => {
-                Ok(Datum::timestamptz_micros(v - 1))
-            }
-            (PrimitiveType::TimestamptzNs, PrimitiveLiteral::Long(v)) => {
-                Ok(Datum::timestamptz_nanos(v - 1))
-            }
-            (PrimitiveType::Int, _)
-            | (PrimitiveType::Long, _)
-            | (PrimitiveType::Decimal { .. }, _)
-            | (PrimitiveType::Date, _)
-            | (PrimitiveType::Timestamp, _) => Err(Error::new(
-                ErrorKind::Unexpected,
-                format!(
-                    "Unsupported literal decrement for type: {:?}",
-                    datum.data_type()
-                ),
-            )),
-            _ => Ok(datum.to_owned()),
-        }
+            _ => Some(datum.to_owned()),
+        })
     }
 
     fn truncate_number_strict(
@@ -1052,21 +967,31 @@ impl Transform {
                 Reference::new(name),
                 func.transform_literal_result(boundary)?,
             ))),
-            PredicateOperator::LessThanOrEq => Some(Predicate::Binary(BinaryExpression::new(
-                PredicateOperator::LessThan,
-                Reference::new(name),
-                func.transform_literal_result(&Self::try_increment_number(boundary)?)?,
-            ))),
+            PredicateOperator::LessThanOrEq => {
+                let Some(next) = Self::adjacent_number(boundary, 1)? else {
+                    return Ok(None);
+                };
+                Some(Predicate::Binary(BinaryExpression::new(
+                    PredicateOperator::LessThan,
+                    Reference::new(name),
+                    func.transform_literal_result(&next)?,
+                )))
+            }
             PredicateOperator::GreaterThan => Some(Predicate::Binary(BinaryExpression::new(
                 PredicateOperator::GreaterThan,
                 Reference::new(name),
                 func.transform_literal_result(boundary)?,
             ))),
-            PredicateOperator::GreaterThanOrEq => Some(Predicate::Binary(BinaryExpression::new(
-                PredicateOperator::GreaterThan,
-                Reference::new(name),
-                func.transform_literal_result(&Self::try_decrement_number(boundary)?)?,
-            ))),
+            PredicateOperator::GreaterThanOrEq => {
+                let Some(previous) = Self::adjacent_number(boundary, -1)? else {
+                    return Ok(None);
+                };
+                Some(Predicate::Binary(BinaryExpression::new(
+                    PredicateOperator::GreaterThan,
+                    Reference::new(name),
+                    func.transform_literal_result(&previous)?,
+                )))
+            }
             PredicateOperator::NotEq => Some(Predicate::Binary(BinaryExpression::new(
                 PredicateOperator::NotEq,
                 Reference::new(name),

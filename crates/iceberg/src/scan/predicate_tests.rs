@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Scans with literals outside the range of a column, and with null checks on nested columns.
+//! Scans with literals outside the range of a column, with columns that some files do not have,
+//! and with null checks on nested columns.
 
 use std::sync::Arc;
 
@@ -33,14 +34,16 @@ use parquet::arrow::ArrowWriter;
 use crate::Result;
 use crate::arrow::ArrowReaderOptions;
 use crate::expr::PredicateOperator::{self, *};
-use crate::expr::{BinaryExpression, Predicate, Reference};
+use crate::expr::{BinaryExpression, Bind, BoundPredicate, Predicate, Reference};
 use crate::spec::{
-    DataContentType, DataFileBuilder, DataFileFormat, Datum, FormatVersion, ListType, MapType,
-    NestedField, PrimitiveType, Schema, Struct, StructType, TableProperties, Type,
+    DataContentType, DataFileBuilder, DataFileFormat, Datum, FormatVersion, ListType, Literal,
+    MapType, NestedField, PrimitiveType, Schema, Struct, StructType, TableProperties, Transform,
+    Type, UnboundPartitionField, UnboundPartitionSpec,
 };
 use crate::table::Table;
 use crate::test_utils::lakehouse::LocalTable;
 use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
+use crate::transform::create_transform_function;
 
 /// The IDs of the rows that match `filter`, read with and without skipping rows by statistics.
 async fn matching(table: &Table, filter: Predicate) -> Result<Vec<i32>> {
@@ -69,39 +72,46 @@ fn compare(op: PredicateOperator, column: &str, literal: Datum) -> Predicate {
     Predicate::Binary(BinaryExpression::new(op, Reference::new(column), literal))
 }
 
-/// Every comparison with `literals` has to select the same rows from a column and from a copy of
-/// it in a wider type, where the literals are in range.
-async fn assert_same_as_wide_column(table: &Table, narrow: &str, wide: &str, literals: &[Datum]) {
-    let on = |column: &str| {
-        let mut filters = vec![];
-        for literal in literals {
-            for op in [
-                LessThan,
-                LessThanOrEq,
-                GreaterThan,
-                GreaterThanOrEq,
-                Eq,
-                NotEq,
-            ] {
-                filters.push(compare(op, column, literal.clone()));
-            }
-            for other in literals {
-                let set = || [literal.clone(), other.clone()];
-                filters.push(Reference::new(column).is_in(set()));
-                filters.push(Reference::new(column).is_not_in(set()));
-            }
+/// Every comparison of `column` with `literals`, and its negation.
+fn comparisons(column: &str, literals: &[Datum]) -> Vec<Predicate> {
+    let mut filters = vec![];
+    for literal in literals {
+        for op in [
+            LessThan,
+            LessThanOrEq,
+            GreaterThan,
+            GreaterThanOrEq,
+            Eq,
+            NotEq,
+        ] {
+            filters.push(compare(op, column, literal.clone()));
         }
-        let negated: Vec<_> = filters.iter().map(|filter| !filter.clone()).collect();
-        filters.into_iter().chain(negated)
-    };
-    for (narrow, wide) in on(narrow).zip(on(wide)) {
-        let message = narrow.to_string();
-        let expected = matching(table, wide).await.unwrap();
-        assert_eq!(
-            matching(table, narrow).await.unwrap(),
-            expected,
-            "{message}"
-        );
+        for other in literals {
+            let set = || [literal.clone(), other.clone()];
+            filters.push(Reference::new(column).is_in(set()));
+            filters.push(Reference::new(column).is_not_in(set()));
+        }
+    }
+    with_negated(filters)
+}
+
+fn with_negated(filters: Vec<Predicate>) -> Vec<Predicate> {
+    let negated: Vec<_> = filters.iter().map(|filter| !filter.clone()).collect();
+    filters.into_iter().chain(negated).collect()
+}
+
+/// `filters` have to select the same rows from `column` and from `copy`, which has equal values.
+async fn assert_same_as_copy(
+    table: &Table,
+    column: &str,
+    copy: &str,
+    filters: impl Fn(&str) -> Vec<Predicate>,
+) {
+    for (filter, on_copy) in filters(column).into_iter().zip(filters(copy)) {
+        let message = filter.to_string();
+        let expected = matching(table, on_copy).await.unwrap();
+        let found = matching(table, filter).await.unwrap();
+        assert_eq!(found, expected, "{message}");
     }
 }
 
@@ -160,9 +170,190 @@ async fn test_literals_out_of_the_range_of_a_column() {
     }
 
     let doubles = [f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300, 1.5].map(Datum::double);
-    assert_same_as_wide_column(&t.table, "float", "double", &doubles).await;
+    assert_same_as_copy(&t.table, "float", "double", |c| comparisons(c, &doubles)).await;
     let longs = [i64::MAX, i64::MIN, 1 << 31, -(1 << 31) - 1, 2].map(Datum::long);
-    assert_same_as_wide_column(&t.table, "int", "long", &longs).await;
+    assert_same_as_copy(&t.table, "int", "long", |c| comparisons(c, &longs)).await;
+}
+
+/// Columns that were added later read as null or as their default in older files. Filters on them
+/// have to find the same rows as filters on columns that always had these values.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_filters_on_columns_missing_from_a_file() {
+    const DEFAULT: i32 = 5;
+    let types = [
+        ("int", PrimitiveType::Int),
+        ("string", PrimitiveType::String),
+        ("float", PrimitiveType::Float),
+        ("default", PrimitiveType::Int),
+    ];
+    let copies = types.iter().zip(2..).map(|((name, ty), id)| {
+        NestedField::optional(id, format!("{name}_copy"), Type::Primitive(ty.clone()))
+    });
+    let id = NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int));
+    let fields = std::iter::once(id).chain(copies).map(Arc::new);
+    let schema = Schema::builder().with_fields(fields).build().unwrap();
+    let mut t = LocalTable::with_schema(FormatVersion::V3, schema, None).await;
+
+    let batch = |t: &LocalTable, ids: std::ops::Range<i32>, is_old: bool| {
+        let schema = arrow_schema(t);
+        let present = |id: &i32| !is_old && id % 4 != 0;
+        let columns = schema.fields().iter().map(|field| {
+            let ids = ids.clone();
+            match field.name().trim_end_matches("_copy") {
+                "id" => Arc::new(Int32Array::from_iter_values(ids)) as ArrayRef,
+                "int" => Arc::new(Int32Array::from_iter(
+                    ids.map(|id| Some(id).filter(present)),
+                )),
+                "string" => Arc::new(StringArray::from_iter(
+                    ids.map(|id| Some(id.to_string()).filter(|_| present(&id))),
+                )),
+                "float" => Arc::new(Float32Array::from_iter(ids.map(|id| {
+                    let value = if id % 3 == 0 { f32::NAN } else { id as f32 };
+                    Some(value).filter(|_| present(&id))
+                }))),
+                _ => Arc::new(Int32Array::from_iter_values(
+                    ids.map(|id| if is_old { DEFAULT } else { id }),
+                )),
+            }
+        });
+        RecordBatch::try_new(Arc::new(schema.clone()), columns.collect()).unwrap()
+    };
+    t.append_batch(None, batch(&t, 0..5, true)).await;
+    let tx = Transaction::new(&t.table);
+    let update = types
+        .into_iter()
+        .fold(tx.update_schema(), |update, (name, ty)| {
+            let ty = Type::Primitive(ty);
+            update.add_column(if name == "default" {
+                AddColumn::required(name, ty, Literal::int(DEFAULT))
+            } else {
+                AddColumn::optional(name, ty)
+            })
+        });
+    let tx = update.apply(tx).unwrap();
+    t.table = tx.commit(t.catalog.as_ref()).await.unwrap();
+    for ids in [5..12, 12..13, 13..14] {
+        t.append_batch(None, batch(&t, ids, false)).await;
+    }
+
+    let ints = [Datum::int(5), Datum::int(9)];
+    for name in ["int", "default"] {
+        let copy = format!("{name}_copy");
+        assert_same_as_copy(&t.table, name, &copy, |c| comparisons(c, &ints)).await;
+    }
+    let strings = [Datum::string("1"), Datum::string("9")];
+    assert_same_as_copy(&t.table, "string", "string_copy", |c| {
+        let starts = |prefix: &Datum| Reference::new(c).starts_with(prefix.clone());
+        let not_starts = |prefix: &Datum| Reference::new(c).not_starts_with(prefix.clone());
+        let prefixes = strings.iter().map(starts);
+        let prefixes = prefixes.chain(strings.iter().map(not_starts));
+        [comparisons(c, &strings), with_negated(prefixes.collect())].concat()
+    })
+    .await;
+    let floats = [Datum::float(5.0_f32), Datum::float(9.0_f32)];
+    assert_same_as_copy(&t.table, "float", "float_copy", |c| {
+        let checks = vec![
+            Reference::new(c).is_nan(),
+            Reference::new(c).is_not_nan(),
+            Reference::new(c).is_null(),
+            Reference::new(c).is_not_null(),
+        ];
+        [comparisons(c, &floats), with_negated(checks)].concat()
+    })
+    .await;
+}
+
+/// The bounds of a type have no next value to project a filter to a partition with.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_filters_at_the_limits_of_a_partitioned_column() {
+    for transform in [Transform::Truncate(10), Transform::Bucket(4)] {
+        let fields = ["id", "int", "long", "long_copy"].iter().zip(1..);
+        let fields = fields.map(|(name, id)| {
+            let is_long = name.starts_with("long");
+            let ty = if is_long {
+                PrimitiveType::Long
+            } else {
+                PrimitiveType::Int
+            };
+            NestedField::required(id, *name, Type::Primitive(ty)).into()
+        });
+        let schema = Schema::builder().with_fields(fields).build().unwrap();
+        let source = |id: i32, name: &str| {
+            UnboundPartitionField::builder()
+                .source_ids(vec![id])
+                .name(format!("{name}_part"))
+                .transform(transform)
+                .build()
+                .unwrap()
+        };
+        let spec = UnboundPartitionSpec::builder()
+            .add_partition_fields([source(2, "int"), source(3, "long")])
+            .unwrap()
+            .build();
+        let mut t = LocalTable::with_schema(FormatVersion::V3, schema, Some(spec)).await;
+        let function = create_transform_function(&transform).unwrap();
+        let ints = [i32::MAX, i32::MAX - 9, 0, -1, i32::MIN + 10];
+        for (id, int) in (0..).zip(ints) {
+            let long = i64::from(int);
+            let batch = RecordBatch::try_new(Arc::new(arrow_schema(&t)), vec![
+                Arc::new(Int32Array::from(vec![id])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![int])),
+                Arc::new(Int64Array::from(vec![long])),
+                Arc::new(Int64Array::from(vec![long])),
+            ]);
+            let partition = [Datum::int(int), Datum::long(long)].map(|value| {
+                let value = function.transform_literal_result(&value).unwrap();
+                Some(Literal::Primitive(value.literal().clone()))
+            });
+            let partition = Some(Struct::from_iter(partition));
+            t.append_batch(partition, batch.unwrap()).await;
+        }
+        let of_int = [i32::MAX, i32::MIN, i32::MIN + 1].map(Datum::long);
+        let of_long = [i64::MAX, i64::MIN, i64::MIN + 1].map(Datum::long);
+        for (name, literals) in [("int", of_int), ("long", of_long)] {
+            let filters = |c: &str| comparisons(c, &literals);
+            assert_same_as_copy(&t.table, name, "long_copy", filters).await;
+        }
+    }
+}
+
+/// A required field of an optional struct is null where the struct is.
+#[test]
+fn test_required_field_of_an_optional_struct_can_be_null() {
+    let int = || Type::Primitive(PrimitiveType::Int);
+    let inner = |id: i32| {
+        Type::Struct(StructType::new(vec![
+            NestedField::required(id, "a", int()).into(),
+        ]))
+    };
+    let schema = Schema::builder()
+        .with_fields([
+            NestedField::optional(1, "optional", inner(3)).into(),
+            NestedField::required(2, "required", inner(4)).into(),
+        ])
+        .build()
+        .unwrap();
+    let schema = Arc::new(schema);
+    let too_large = || Datum::long(i64::MAX);
+    for (parent, is_known) in [("optional", false), ("required", true)] {
+        let column = || Reference::new(format!("{parent}.a"));
+        for (filter, expected) in [
+            (column().less_than(too_large()), BoundPredicate::AlwaysTrue),
+            (
+                column().not_equal_to(too_large()),
+                BoundPredicate::AlwaysTrue,
+            ),
+            (
+                column().is_not_in([too_large(), Datum::long(i64::MIN)]),
+                BoundPredicate::AlwaysTrue,
+            ),
+            (column().is_not_null(), BoundPredicate::AlwaysTrue),
+            (column().is_null(), BoundPredicate::AlwaysFalse),
+        ] {
+            let bound = filter.bind(schema.clone(), true).unwrap();
+            assert_eq!(bound == expected, is_known, "{parent}: {bound}");
+        }
+    }
 }
 
 fn nested_type(name: &str) -> Type {
