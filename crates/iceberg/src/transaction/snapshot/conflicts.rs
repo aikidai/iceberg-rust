@@ -20,9 +20,9 @@ use std::collections::{HashMap, HashSet};
 
 use futures::{TryStreamExt, pin_mut};
 
-use super::current_manifests;
 use super::live_files::{LiveFiles, live_entries, same_partition, single_data_file};
 use super::manifest_filter::RemovedFileIdentity;
+use super::{current_manifests, snapshot_manifests};
 use crate::error::{Result, invalid_data};
 use crate::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, ManifestContentType, TableMetadata,
@@ -88,6 +88,40 @@ impl PlannedSnapshot {
 
 pub(crate) fn conflict(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Commit(CommitErrorKind::Conflict), message)
+}
+
+/// Fails unless all of `files`, which are in the current snapshot, were in `planned` already.
+///
+/// Rows of a newer file may already differ from what the commit was planned on.
+pub(crate) async fn validate_planned_files(
+    table: &Table,
+    planned: PlannedSnapshot,
+    files: &[DataFile],
+) -> Result<()> {
+    let metadata = table.metadata();
+    if files.is_empty() || planned.is_current(metadata) {
+        return Ok(());
+    }
+    planned.require_ancestor(metadata)?;
+    let mut newer: HashSet<&str> = files.iter().map(|file| file.file_path()).collect();
+    if let Some(snapshot) = planned.id.and_then(|id| metadata.snapshot_by_id(id)) {
+        let manifests = snapshot_manifests(table, snapshot)
+            .await?
+            .into_iter()
+            .filter(|manifest| manifest.content == ManifestContentType::Data);
+        let paths = newer.clone();
+        let entries = live_entries(table, manifests, |entry| paths.contains(entry.file_path()));
+        pin_mut!(entries);
+        while let Some(entry) = entries.try_next().await? {
+            newer.remove(entry.file_path());
+        }
+    }
+    match newer.into_iter().min() {
+        None => Ok(()),
+        Some(path) => Err(conflict(format!(
+            "Data file {path} was added after the snapshot this commit was planned against"
+        ))),
+    }
 }
 
 /// What becomes of the rows of the data files that a commit removes or deletes rows from.

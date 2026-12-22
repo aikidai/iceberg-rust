@@ -642,3 +642,75 @@ async fn count_ids(t: &LocalTable) -> usize {
     let batches: Vec<RecordBatch> = batches.try_collect().await.unwrap();
     batches.iter().map(|batch| batch.num_rows()).sum()
 }
+
+#[tokio::test]
+async fn test_vectors_for_a_file_newer_than_the_transaction_conflict() {
+    let mut t = LocalTable::new(FormatVersion::V3).await;
+    let a = t.append(&[(1, "a"), (2, "b")]).await;
+    let schema = t.table.metadata().current_schema().clone();
+    let rows = vec![t.batch(&[(1, "x"), (2, "y")])];
+    let updated = t.write(schema.clone(), None, rows).await;
+    let tx = Transaction::new(&t.table);
+
+    // Row 1 is deleted by rewriting its file.
+    let g = t.write(schema, None, vec![t.batch(&[(2, "b")])]).await;
+    let rewrite = overwrite(&t.table, &a, g.clone());
+    t.table = rewrite.commit(t.catalog.as_ref()).await.unwrap();
+    let vectors = vectors(&t.table, &[(g[0].file_path(), &[0])]).await;
+    let action = tx.row_delta().add_data_files(updated);
+    let tx = action.add_deletion_vectors(vectors).apply(tx).unwrap();
+    assert_conflict(tx.commit(t.catalog.as_ref()).await);
+    t.reload().await;
+    assert_eq!(t.ids().await, vec![2]);
+}
+
+#[tokio::test]
+async fn test_vectors_written_for_a_rolled_back_snapshot_conflict() {
+    let mut t = LocalTable::new(FormatVersion::V3).await;
+    let a = t.append(&[(1, "a"), (2, "b")]).await;
+    let first = t.table.metadata().current_snapshot_id().unwrap();
+    let tx = Transaction::new(&t.table);
+    t.append(&[(3, "c")]).await;
+    let vectors = vectors(&t.table, &[(a.file_path(), &[0])]).await;
+    t.set_ref("main", first, false).await;
+    let tx = tx
+        .row_delta()
+        .add_deletion_vectors(vectors)
+        .apply(tx)
+        .unwrap();
+    assert_conflict(tx.commit(t.catalog.as_ref()).await);
+}
+
+#[tokio::test]
+async fn test_removed_files_must_be_live_in_the_snapshot_of_the_transaction() {
+    for version in [FormatVersion::V1, FormatVersion::V2, FormatVersion::V3] {
+        for was_empty in [false, true] {
+            for is_rewrite in [false, true] {
+                let mut t = LocalTable::new(version).await;
+                let mut tx = Transaction::new(&t.table);
+                let a = t.append(&[(1, "a"), (2, "b")]).await;
+                if !was_empty {
+                    tx = Transaction::new(&t.table);
+                }
+                let schema = t.table.metadata().current_schema().clone();
+                let batch = t.batch(&[(1, "a"), (2, "b")]);
+                let new = t.write(schema.clone(), None, vec![batch]).await;
+                let g = t
+                    .write(schema, None, vec![t.batch(&[(2, "b"), (3, "c")])])
+                    .await;
+                let other = overwrite(&t.table, &a, g.clone());
+                t.table = other.commit(t.catalog.as_ref()).await.unwrap();
+                let tx = if is_rewrite {
+                    let action = tx.rewrite_files().delete_data_files(g);
+                    action.add_data_files(new).apply(tx)
+                } else {
+                    let action = tx.overwrite().delete_data_files(g);
+                    action.add_data_files(new).apply(tx)
+                };
+                assert_conflict(tx.unwrap().commit(t.catalog.as_ref()).await);
+                t.reload().await;
+                assert_eq!(t.ids().await, vec![2, 3]);
+            }
+        }
+    }
+}

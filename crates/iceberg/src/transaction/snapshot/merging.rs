@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use super::conflicts::{
     MovedRows, PlannedSnapshot, validate_deletion_vectors, validate_no_new_deletes,
+    validate_planned_files,
 };
 use super::manifest_filter::ManifestFilterManager;
 use super::{
@@ -154,6 +155,18 @@ impl MergingIntent {
             .chain(&with_deleted_rows)
             .cloned()
             .collect();
+        let added: HashSet<&str> = self
+            .added_data_files
+            .iter()
+            .map(|f| f.file_path())
+            .collect();
+        let already_live: Vec<DataFile> = with_deleted_rows
+            .iter()
+            .filter(|file| !added.contains(file.file_path()))
+            .chain(removed_data_files)
+            .cloned()
+            .collect();
+        validate_planned_files(table, planned, &already_live).await?;
         validate_no_new_deletes(table, planned, &changed, &self.added_data_files, moved_rows).await
     }
 }

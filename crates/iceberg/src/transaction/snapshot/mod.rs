@@ -43,9 +43,9 @@ use crate::error::{Result, invalid_data};
 use crate::spec::{
     DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestEntry,
     ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter, ManifestWriterBuilder,
-    Operation, PartitionSpec, PartitionSpecRef, SchemaRef, Snapshot, SnapshotReference,
-    SnapshotRetention, SnapshotSummaryCollector, Struct, StructType, Summary, TableMetadata,
-    TableProperties, set_iceberg_version, update_snapshot_summaries,
+    Operation, PartitionSpec, PartitionSpecRef, SchemaRef, Snapshot, SnapshotRef,
+    SnapshotReference, SnapshotRetention, SnapshotSummaryCollector, Struct, StructType, Summary,
+    TableMetadata, TableProperties, set_iceberg_version, update_snapshot_summaries,
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
@@ -184,10 +184,16 @@ pub(crate) fn validate_partition_value(
 /// must persist across snapshots until `expire_snapshots` cleans them up.
 /// Dropping them lets the removed files reappear as live data (see #2148).
 pub(crate) async fn current_manifests(table: &Table) -> Result<Vec<ManifestFile>> {
-    let Some(snapshot) = table.metadata().current_snapshot() else {
-        return Ok(vec![]);
-    };
+    match table.metadata().current_snapshot() {
+        Some(snapshot) => snapshot_manifests(table, snapshot).await,
+        None => Ok(vec![]),
+    }
+}
 
+pub(crate) async fn snapshot_manifests(
+    table: &Table,
+    snapshot: &SnapshotRef,
+) -> Result<Vec<ManifestFile>> {
     let manifest_list = table.manifest_list_reader(snapshot).load().await?;
 
     Ok(manifest_list
