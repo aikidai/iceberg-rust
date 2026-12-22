@@ -5503,7 +5503,7 @@ mod tests {
             let file = File::open(format!(
                 "{}/testdata/{}",
                 env!("CARGO_MANIFEST_DIR"),
-                "create_table_response.json"
+                "load_table_response.json"
             ))
             .unwrap();
             let reader = BufReader::new(file);
@@ -5653,7 +5653,7 @@ mod tests {
             let file = File::open(format!(
                 "{}/testdata/{}",
                 env!("CARGO_MANIFEST_DIR"),
-                "create_table_response.json"
+                "load_table_response.json"
             ))
             .unwrap();
             let reader = BufReader::new(file);
