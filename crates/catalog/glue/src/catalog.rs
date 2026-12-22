@@ -1257,6 +1257,46 @@ mod tests {
         }
     }
 
+    /// Some client errors say that the service gave up waiting, not that it changed nothing.
+    #[tokio::test]
+    async fn test_update_table_looks_for_its_metadata_after_an_uncertain_client_error() {
+        for response in [
+            (400, "OperationTimeoutException"),
+            (408, "RequestTimeoutException"),
+            (400, "FederationSourceException"),
+            (400, "FederationSourceRetryableException"),
+            (400, "GlueEncryptionException"),
+            (400, "SomethingNewException"),
+        ] {
+            let table = commit_with_update_responses(&[response; 3], true).await;
+            let table = table.unwrap_or_else(|e| panic!("{response:?}: {e}"));
+            let value = table.metadata().properties().get("key");
+            assert_eq!(value, Some(&"value".to_string()), "{response:?}");
+
+            let error = commit_with_update_responses(&[response; 3], false).await;
+            let error = error.unwrap_err();
+            let unknown = ErrorKind::Commit(CommitErrorKind::StateUnknown);
+            assert_eq!(error.kind(), unknown, "{response:?}");
+            assert!(!error.retryable() && !error.is_commit_rejected());
+            assert!(error.to_string().contains(response.1), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_update_table_keeps_the_error_of_a_certain_rejection() {
+        for (status, code, kind) in [
+            (400, "AccessDeniedException", ErrorKind::Unexpected),
+            (400, "InvalidInputException", ErrorKind::Unexpected),
+            (400, "EntityNotFoundException", ErrorKind::TableNotFound),
+            (400, "ThrottlingException", ErrorKind::Unexpected),
+        ] {
+            let error = commit_with_update_responses(&[(status, code); 3], false).await;
+            let error = error.unwrap_err();
+            assert_eq!(error.kind(), kind, "{code}");
+            assert!(error.to_string().contains(code), "{error}");
+        }
+    }
+
     #[test]
     fn test_catalog_properties() {
         let properties = GlueCatalogProperties::from_properties(&HashMap::from([

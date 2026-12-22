@@ -25,6 +25,7 @@ use aws_sdk_glue::config::interceptors::{
 };
 use aws_sdk_glue::config::{ConfigBag, Credentials, Intercept, RuntimeComponents};
 use aws_sdk_glue::error::BoxError;
+use aws_sdk_glue::operation::update_table::UpdateTableError;
 use aws_sdk_glue::types::{Database, DatabaseInput, StorageDescriptor, TableInput};
 use iceberg::spec::TableMetadata;
 use iceberg::table::Table;
@@ -105,12 +106,41 @@ pub(crate) async fn create_sdk_config(
     config.load().await
 }
 
+/// Error codes that prove that Glue did not apply an update. A 4xx status does
+/// not: it answers a timeout with 400.
+const REJECTIONS: &[&str] = &[
+    "AccessDenied",
+    "AccessDeniedException",
+    "AlreadyExistsException",
+    "ConcurrentModificationException",
+    "EntityNotFoundException",
+    "ExpiredToken",
+    "ExpiredTokenException",
+    "IncompleteSignature",
+    "InvalidClientTokenId",
+    "InvalidInputException",
+    "InvalidSignatureException",
+    "MissingAuthenticationToken",
+    "MissingAuthenticationTokenException",
+    "NotAuthorized",
+    "OptInRequired",
+    "RequestExpired",
+    "RequestLimitExceeded",
+    "ResourceNumberLimitExceededException",
+    "SignatureDoesNotMatch",
+    "Throttling",
+    "ThrottlingException",
+    "TooManyRequestsException",
+    "UnrecognizedClientException",
+    "ValidationError",
+    "ValidationException",
+];
+
 /// Tracks whether the service rejected every attempt the SDK made for one
 /// request.
 ///
-/// A client error (4xx) proves an attempt was not applied. An attempt that
-/// ended any other way, such as a timeout, a lost connection or a server
-/// error, may have been applied.
+/// An attempt that ended without one of the [`REJECTIONS`], such as with a
+/// timeout, a lost connection or a server error, may have been applied.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AttemptTracker {
     attempts: Arc<AtomicUsize>,
@@ -151,10 +181,11 @@ impl Intercept for AttemptTracker {
         _runtime_components: &RuntimeComponents,
         _cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
-        if context
-            .response()
-            .is_some_and(|response| response.status().is_client_error())
-        {
+        let code = context
+            .output_or_error()
+            .and_then(|result| result.err()?.as_operation_error())
+            .and_then(|error| error.downcast_ref::<UpdateTableError>()?.meta().code());
+        if code.is_some_and(|code| REJECTIONS.contains(&code)) {
             self.unrejected.fetch_sub(1, Ordering::SeqCst);
         }
         Ok(())

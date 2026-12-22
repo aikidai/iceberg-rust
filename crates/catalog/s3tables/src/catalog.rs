@@ -957,6 +957,44 @@ mod tests {
         }
     }
 
+    /// Some client errors say that the service gave up waiting, not that it changed nothing.
+    #[tokio::test]
+    async fn test_update_table_looks_for_its_metadata_after_an_uncertain_client_error() {
+        for response in [
+            (408, "RequestTimeoutException"),
+            (400, "RequestTimeout"),
+            (400, "SomethingNewException"),
+        ] {
+            let table = commit_with_update_responses(&[response; 3], true).await;
+            let table = table.unwrap_or_else(|e| panic!("{response:?}: {e}"));
+            let value = table.metadata().properties().get("key");
+            assert_eq!(value, Some(&"value".to_string()), "{response:?}");
+
+            let error = commit_with_update_responses(&[response; 3], false).await;
+            let error = error.unwrap_err();
+            let unknown = ErrorKind::Commit(CommitErrorKind::StateUnknown);
+            assert_eq!(error.kind(), unknown, "{response:?}");
+            assert!(!error.retryable() && !error.is_commit_rejected());
+            assert!(format!("{error:?}").contains(response.1), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_update_table_keeps_the_error_of_a_certain_rejection() {
+        for (status, code, kind) in [
+            (403, "ForbiddenException", ErrorKind::Unexpected),
+            (403, "AccessDeniedException", ErrorKind::Unexpected),
+            (400, "BadRequestException", ErrorKind::Unexpected),
+            (404, "NotFoundException", ErrorKind::TableNotFound),
+            (429, "TooManyRequestsException", ErrorKind::Unexpected),
+        ] {
+            let error = commit_with_update_responses(&[(status, code); 3], false).await;
+            let error = error.unwrap_err();
+            assert_eq!(error.kind(), kind, "{code}");
+            assert!(format!("{error:?}").contains(code), "{error:?}");
+        }
+    }
+
     #[test]
     fn test_catalog_properties() {
         let properties = S3TablesCatalogProperties::from_properties(&HashMap::from([
