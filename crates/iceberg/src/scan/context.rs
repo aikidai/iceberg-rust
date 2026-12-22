@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use futures::channel::mpsc::{Receiver, Sender, channel};
 use futures::{SinkExt, TryFutureExt};
+use tokio::sync::oneshot;
 
 use crate::delete_file_index::DeleteFileIndex;
 use crate::expr::{Bind, BoundPredicate, Predicate};
@@ -41,6 +42,10 @@ pub(crate) struct ManifestFileContext {
     manifest_file: ManifestFile,
 
     sender: Sender<ManifestEntryContext>,
+
+    /// Told when all entries of a delete manifest are sent. The end of the channel does not prove
+    /// that, because a panic or a cancelled task ends it too.
+    delete_entries_sent: Option<oneshot::Sender<Result<()>>>,
 
     field_ids: Arc<Vec<i32>>,
     bound_predicates: Option<Arc<BoundPredicates>>,
@@ -100,7 +105,16 @@ fn partition_types_differ(current: &StructType, written: &StructType) -> bool {
 
 impl ManifestFileContext {
     /// Fetches the manifest and streams its live entries to the context's channel.
-    pub(crate) async fn fetch_manifest_and_stream_manifest_entries(self) -> Result<()> {
+    pub(crate) async fn fetch_manifest_and_stream_manifest_entries(mut self) -> Result<()> {
+        let sent = self.delete_entries_sent.take();
+        let result = self.stream_manifest_entries().await;
+        if let Some(sent) = sent {
+            let _ = sent.send(result.as_ref().copied().map_err(Error::duplicate));
+        }
+        result
+    }
+
+    async fn stream_manifest_entries(self) -> Result<()> {
         let ManifestFileContext {
             manifest_reader,
             manifest_file,
@@ -108,6 +122,7 @@ impl ManifestFileContext {
             snapshot_schema,
             field_ids,
             mut sender,
+            delete_entries_sent: _,
             expression_evaluator_cache,
             delete_file_index,
             name_mapping,
@@ -262,6 +277,15 @@ fn split_offsets_if_well_defined(data_file: &DataFile) -> Option<Vec<u64>> {
     split_offsets_are_well_defined(&offsets, data_file.file_size_in_bytes()).then_some(offsets)
 }
 
+/// The manifests that a scan has to read.
+pub(crate) struct PlannedManifests {
+    pub(crate) manifests: Vec<ManifestFileContext>,
+    /// The entries of each data manifest, in manifest list order.
+    pub(crate) data_entries: Vec<Receiver<ManifestEntryContext>>,
+    /// One for each delete manifest.
+    pub(crate) delete_entries_sent: Vec<oneshot::Receiver<Result<()>>>,
+}
+
 /// PlanContext wraps a [`SnapshotRef`] alongside all the other
 /// objects that are required to perform a scan file plan.
 #[derive(Debug)]
@@ -327,18 +351,13 @@ impl PlanContext {
         Ok(partition_filter)
     }
 
-    /// Also returns the receivers of the data manifests' entries, in manifest list order.
-    #[allow(clippy::type_complexity)]
     pub(crate) fn build_manifest_file_contexts(
         &self,
         manifest_list: Arc<ManifestList>,
         data_channel_size: usize,
         delete_file_idx: DeleteFileIndex,
         delete_file_tx: Sender<ManifestEntryContext>,
-    ) -> Result<(
-        Vec<ManifestFileContext>,
-        Vec<Receiver<ManifestEntryContext>>,
-    )> {
+    ) -> Result<PlannedManifests> {
         let mut manifest_files = manifest_list.entries().iter().collect::<Vec<_>>();
         // Sort manifest files to process delete manifests first.
         // This avoids a deadlock where the producer blocks on sending data manifest entries
@@ -353,7 +372,8 @@ impl PlanContext {
         });
 
         let mut filtered_mfcs = vec![];
-        let mut data_receivers = vec![];
+        let mut data_entries = vec![];
+        let mut delete_entries_sent = vec![];
         for manifest_file in manifest_files {
             let is_delete = manifest_file.content == ManifestContentType::Deletes;
             let has_live_files =
@@ -385,24 +405,31 @@ impl PlanContext {
             if !has_live_files {
                 continue;
             }
-            let tx = if is_delete {
-                delete_file_tx.clone()
+            let (tx, sent) = if is_delete {
+                let (sent_tx, sent_rx) = oneshot::channel();
+                delete_entries_sent.push(sent_rx);
+                (delete_file_tx.clone(), Some(sent_tx))
             } else {
                 let (tx, rx) = channel(data_channel_size);
-                data_receivers.push(rx);
-                tx
+                data_entries.push(rx);
+                (tx, None)
             };
             let mfc = self.create_manifest_file_context(
                 manifest_file,
                 partition_bound_predicate,
                 tx,
+                sent,
                 delete_file_idx.clone(),
             );
 
             filtered_mfcs.push(mfc);
         }
 
-        Ok((filtered_mfcs, data_receivers))
+        Ok(PlannedManifests {
+            manifests: filtered_mfcs,
+            data_entries,
+            delete_entries_sent,
+        })
     }
 
     fn create_manifest_file_context(
@@ -410,6 +437,7 @@ impl PlanContext {
         manifest_file: &ManifestFile,
         partition_filter: Option<Arc<BoundPredicate>>,
         sender: Sender<ManifestEntryContext>,
+        delete_entries_sent: Option<oneshot::Sender<Result<()>>>,
         delete_file_index: DeleteFileIndex,
     ) -> ManifestFileContext {
         let bound_predicates =
@@ -428,6 +456,7 @@ impl PlanContext {
             manifest_file: manifest_file.clone(),
             bound_predicates,
             sender,
+            delete_entries_sent,
             manifest_reader: self.manifest_reader.clone(),
             snapshot_schema: self.snapshot_schema.clone(),
             field_ids: self.field_ids.clone(),

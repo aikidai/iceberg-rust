@@ -294,6 +294,14 @@ impl Error {
         self.before_commit_request
     }
 
+    /// Copies the error for another task that waits for the same result.
+    pub(crate) fn duplicate(&self) -> Self {
+        let mut copy = Error::new(self.kind, self.message.clone()).with_retryable(self.retryable);
+        copy.context = self.context.clone();
+        copy.source = self.source.as_ref().map(|src| anyhow::anyhow!("{src:#}"));
+        copy
+    }
+
     /// Set retryable of the error.
     pub fn with_retryable(mut self, retryable: bool) -> Self {
         self.retryable = retryable;

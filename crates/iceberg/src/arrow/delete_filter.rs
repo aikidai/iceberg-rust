@@ -20,11 +20,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use tokio::sync::Notify;
 use tokio::sync::futures::OwnedNotified;
-use tokio::sync::oneshot::Receiver;
 
 use crate::arrow::caching_delete_file_loader::EqDeleteSet;
 use crate::delete_vector::DeleteVector;
-use crate::runtime::Runtime;
 use crate::scan::{FileScanTask, FileScanTaskDeleteFile};
 use crate::spec::DataContentType;
 use crate::{Error, ErrorKind, Result};
@@ -33,6 +31,8 @@ use crate::{Error, ErrorKind, Result};
 enum EqDelState {
     Loading(Arc<Notify>),
     Loaded(Arc<EqDeleteSet>),
+    /// The next task that needs the file loads it again.
+    Failed(Box<Error>),
 }
 
 /// State tracking for positional delete files.
@@ -57,7 +57,6 @@ struct DeleteFileFilterState {
 #[derive(Clone, Debug)]
 pub(crate) struct DeleteFilter {
     state: Arc<RwLock<DeleteFileFilterState>>,
-    runtime: Runtime,
 }
 
 /// One attempt to load a positional delete file, shared with the tasks waiting on it.
@@ -66,7 +65,7 @@ pub(crate) struct PosDelAttempt {
     notify: Arc<Notify>,
     /// Set when the load fails, so the tasks waiting on it get the error instead of
     /// each opening the file again.
-    failure: OnceLock<(ErrorKind, String)>,
+    failure: OnceLock<Error>,
 }
 
 /// A wait on another task's positional delete load, from [`PosDelLoadAction::WaitFor`].
@@ -82,7 +81,7 @@ impl PosDelWait {
     pub(crate) async fn wait(self) -> Result<()> {
         self.notified.await;
         match self.attempt.failure.get() {
-            Some((kind, message)) => Err(Error::new(*kind, message.clone())),
+            Some(error) => Err(error.duplicate()),
             None => Ok(()),
         }
     }
@@ -127,7 +126,7 @@ impl PosDelLoadGuard {
     /// Ends the load with `error`, which the tasks waiting on it return. Later calls to
     /// [`DeleteFilter::try_start_pos_del_load`] start a new attempt.
     pub(crate) fn fail(self, error: &Error) {
-        let _ = self.attempt.failure.set((error.kind(), error.to_string()));
+        let _ = self.attempt.failure.set(error.duplicate());
     }
 }
 
@@ -139,12 +138,64 @@ impl Drop for PosDelLoadGuard {
     }
 }
 
+/// Ownership of an in-progress equality delete load, returned by
+/// [`DeleteFilter::try_start_eq_del_load`].
+///
+/// Dropping it without calling [`finish`](Self::finish) or [`fail`](Self::fail) fails the load,
+/// so the tasks waiting for it never wait forever.
+pub(crate) struct EqDelLoadGuard {
+    filter: DeleteFilter,
+    file_path: String,
+    ended: bool,
+}
+
+impl EqDelLoadGuard {
+    /// Stores the loaded set and wakes any waiters.
+    pub(crate) fn finish(mut self, set: Arc<EqDeleteSet>) {
+        self.end(EqDelState::Loaded(set));
+    }
+
+    /// Ends the load with `error`, which the tasks waiting on it return.
+    pub(crate) fn fail(mut self, error: &Error) {
+        self.end(EqDelState::Failed(Box::new(error.duplicate())));
+    }
+
+    fn end(&mut self, new_state: EqDelState) {
+        self.ended = true;
+        // This also runs while unwinding from a panic, where a second panic would abort.
+        let mut state = self
+            .filter
+            .state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let old_state = state
+            .equality_deletes
+            .insert(self.file_path.clone(), new_state);
+        drop(state);
+        debug_assert!(matches!(old_state, Some(EqDelState::Loading(_))));
+        if let Some(EqDelState::Loading(notify)) = old_state {
+            notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for EqDelLoadGuard {
+    fn drop(&mut self) {
+        if !self.ended {
+            let message = format!(
+                "Loading equality delete file '{}' stopped before it was complete",
+                self.file_path
+            );
+            let error = Error::new(ErrorKind::Unexpected, message);
+            self.end(EqDelState::Failed(Box::new(error)));
+        }
+    }
+}
+
 impl DeleteFilter {
-    /// Create a new DeleteFilter with the given runtime.
-    pub(crate) fn new(runtime: Runtime) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Arc::new(RwLock::new(DeleteFileFilterState::default())),
-            runtime,
         }
     }
 
@@ -167,21 +218,24 @@ impl DeleteFilter {
             .and_then(|st| st.delete_vectors.get(data_file_path).cloned())
     }
 
-    pub(crate) fn try_start_eq_del_load(&self, file_path: &str) -> Option<Arc<Notify>> {
+    /// Marks an equality delete file as "loading". Returns `None` if it is loaded already, or if
+    /// another task is loading it.
+    pub(crate) fn try_start_eq_del_load(&self, file_path: &str) -> Option<EqDelLoadGuard> {
         let mut state = self.state.write().unwrap();
-
-        // Skip if already loaded/loading - another task owns it
-        if state.equality_deletes.contains_key(file_path) {
+        if let Some(EqDelState::Loading(_) | EqDelState::Loaded(_)) =
+            state.equality_deletes.get(file_path)
+        {
             return None;
         }
-
-        // Mark as loading to prevent duplicate work
-        let notifier = Arc::new(Notify::new());
+        let loading = EqDelState::Loading(Arc::new(Notify::new()));
         state
             .equality_deletes
-            .insert(file_path.to_string(), EqDelState::Loading(notifier.clone()));
-
-        Some(notifier)
+            .insert(file_path.to_string(), loading);
+        Some(EqDelLoadGuard {
+            filter: self.clone(),
+            file_path: file_path.to_string(),
+            ended: false,
+        })
     }
 
     /// Attempts to mark a positional delete file as "loading".
@@ -253,30 +307,22 @@ impl DeleteFilter {
     }
 
     /// Retrieve the equality delete set for a given eq delete file path
+    ///
+    /// Waits for a load in progress, and returns its error if it fails.
     pub(crate) async fn get_equality_delete_set_for_delete_file_path(
         &self,
         file_path: &str,
-    ) -> Option<Arc<EqDeleteSet>> {
-        // Build the `Notified` while holding the read lock. `notified_owned()` records tokio's
-        // `notify_waiters_calls` counter at construction and completes on first poll if that
-        // counter has since advanced. Reading the counter under the lock guarantees it is taken
-        // before `insert_equality_delete` can advance it via `notify_waiters()`, so the
-        // notification is never missed even though we `.await` after releasing the lock.
-        let notified = {
-            match self.state.read().unwrap().equality_deletes.get(file_path) {
-                None => return None,
-                Some(EqDelState::Loading(notifier)) => notifier.clone().notified_owned(),
-                Some(EqDelState::Loaded(set)) => {
-                    return Some(set.clone());
-                }
-            }
-        };
-
-        notified.await;
-
-        match self.state.read().unwrap().equality_deletes.get(file_path) {
-            Some(EqDelState::Loaded(set)) => Some(set.clone()),
-            _ => unreachable!("Cannot be any other state than loaded"),
+    ) -> Result<Option<Arc<EqDeleteSet>>> {
+        loop {
+            // Created under the read lock, so `notify_waiters()`, which stores no permit, cannot
+            // run between reading the state and waiting.
+            let notified = match self.state.read().unwrap().equality_deletes.get(file_path) {
+                None => return Ok(None),
+                Some(EqDelState::Loading(notify)) => notify.clone().notified_owned(),
+                Some(EqDelState::Loaded(set)) => return Ok(Some(set.clone())),
+                Some(EqDelState::Failed(error)) => return Err(error.duplicate()),
+            };
+            notified.await;
         }
     }
 
@@ -294,7 +340,7 @@ impl DeleteFilter {
 
             let Some(set) = self
                 .get_equality_delete_set_for_delete_file_path(delete.file_path())
-                .await
+                .await?
             else {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
@@ -347,32 +393,6 @@ impl DeleteFilter {
 
         *entry.lock().unwrap() |= delete_vector;
     }
-
-    /// Stores the equality delete set that `eq_del` delivers, and wakes the tasks
-    /// waiting on `notify`, the notifier from [`Self::try_start_eq_del_load`].
-    pub(crate) fn insert_equality_delete(
-        &self,
-        delete_file_path: &str,
-        notify: Arc<Notify>,
-        eq_del: Receiver<Arc<EqDeleteSet>>,
-    ) {
-        debug_assert!(matches!(
-            self.state.read().unwrap().equality_deletes.get(delete_file_path),
-            Some(EqDelState::Loading(stored)) if Arc::ptr_eq(stored, &notify)
-        ));
-        let state = self.state.clone();
-        let delete_file_path = delete_file_path.to_string();
-        self.runtime.cpu().spawn(async move {
-            let eq_del = eq_del.await.unwrap();
-            {
-                let mut state = state.write().unwrap();
-                state
-                    .equality_deletes
-                    .insert(delete_file_path, EqDelState::Loaded(eq_del));
-            }
-            notify.notify_waiters();
-        });
-    }
 }
 
 pub(crate) fn is_equality_delete(f: &FileScanTaskDeleteFile) -> bool {
@@ -397,6 +417,7 @@ pub(crate) mod tests {
         CachingDeleteFileLoader, EqDeleteKey, EqDeleteKeySet, EqDeleteSet,
     };
     use crate::io::FileIO;
+    use crate::runtime::Runtime;
     use crate::spec::{DataFileFormat, Datum, NestedField, PrimitiveType, Schema, Type};
 
     type ArrowSchemaRef = Arc<ArrowSchema>;
@@ -414,7 +435,7 @@ pub(crate) mod tests {
     // `WaitFor(Arc<Notify>)` contract the waiter created its `Notified` too late and hung.
     #[tokio::test]
     async fn test_wait_for_completes_when_load_finishes_before_await() {
-        let filter = DeleteFilter::new(Runtime::current());
+        let filter = DeleteFilter::new();
         let path = "s3://bucket/pos-delete.parquet";
 
         let PosDelLoadAction::Load(guard) = filter.try_start_pos_del_load(path) else {
@@ -437,7 +458,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_cancelled_pos_del_load_wakes_waiters_and_can_be_retried() {
-        let filter = DeleteFilter::new(Runtime::current());
+        let filter = DeleteFilter::new();
         let path = "s3://bucket/pos-delete.parquet";
 
         let PosDelLoadAction::Load(guard) = filter.try_start_pos_del_load(path) else {
@@ -465,7 +486,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_failed_pos_del_load_returns_its_error_to_waiters() {
-        let filter = DeleteFilter::new(Runtime::current());
+        let filter = DeleteFilter::new();
         let path = "s3://bucket/pos-delete.parquet";
 
         let PosDelLoadAction::Load(guard) = filter.try_start_pos_del_load(path) else {
@@ -489,8 +510,8 @@ pub(crate) mod tests {
                 .expect("WaitFor future must resolve when the load fails")
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::DataInvalid);
-            assert!(err.message().contains("bad file"), "{err}");
-            assert!(err.message().contains("403 Forbidden"), "{err}");
+            assert!(err.to_string().contains("bad file"), "{err}");
+            assert!(err.to_string().contains("403 Forbidden"), "{err}");
         }
 
         // Only the waiters of that attempt get the error; a later call loads again.
@@ -500,30 +521,35 @@ pub(crate) mod tests {
         ));
     }
 
-    // A task that finds the load started before the loader calls `insert_equality_delete`
-    // must be woken when the set arrives.
     #[tokio::test]
-    async fn test_eq_del_waiter_registered_before_insert_is_woken() {
-        let filter = DeleteFilter::new(Runtime::current());
+    async fn test_eq_del_waiters_get_the_set_or_the_error() {
+        let filter = DeleteFilter::new();
         let path = "s3://bucket/eq-delete.parquet";
-        let notify = filter.try_start_eq_del_load(path).unwrap();
-
-        let mut waiter = Box::pin(filter.get_equality_delete_set_for_delete_file_path(path));
-        // Registers the waiter on the notifier that `try_start_eq_del_load` stored.
-        assert!(futures::poll!(&mut waiter).is_pending());
-
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        filter.insert_equality_delete(path, notify, rx);
         let set = Arc::new(EqDeleteSet {
             keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
             fields: vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))],
         });
-        tx.send(set.clone()).unwrap();
-
-        let loaded = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
-            .await
-            .expect("waiter did not wake after the set arrived");
-        assert_eq!(loaded, Some(set));
+        let missing = Error::new(ErrorKind::DataInvalid, "no such file");
+        type End = fn(EqDelLoadGuard, Arc<EqDeleteSet>, &Error);
+        let ends: [(End, &str); 3] = [
+            (|load, _, _| drop(load), "stopped before"),
+            (|load, _, missing| load.fail(missing), "no such file"),
+            (|load, set, _| load.finish(set), ""),
+        ];
+        // A failed load can be started again.
+        for (end, message) in ends {
+            let load = filter.try_start_eq_del_load(path).unwrap();
+            assert!(filter.try_start_eq_del_load(path).is_none());
+            let mut waiter = Box::pin(filter.get_equality_delete_set_for_delete_file_path(path));
+            assert!(futures::poll!(&mut waiter).is_pending());
+            end(load, set.clone(), &missing);
+            let waited = tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await;
+            match waited.expect("the waiter was not woken") {
+                Ok(loaded) => assert_eq!((loaded, message), (Some(set.clone()), "")),
+                Err(err) => assert!(!message.is_empty() && err.message().contains(message)),
+            }
+        }
+        assert!(filter.try_start_eq_del_load(path).is_none());
     }
 
     #[tokio::test]
@@ -761,17 +787,15 @@ pub(crate) mod tests {
     }
 
     fn insert_set(filter: &DeleteFilter, path: &str, set: EqDeleteSet) {
-        let notify = filter.try_start_eq_del_load(path).unwrap();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        filter.insert_equality_delete(path, notify, rx);
-        tx.send(Arc::new(set)).unwrap();
+        let load = filter.try_start_eq_del_load(path).unwrap();
+        load.finish(Arc::new(set));
     }
 
     // Delete files that key on different equality columns must not be merged.
     #[tokio::test]
     async fn test_build_equality_delete_sets_mixed_ids_not_merged() {
         let task = task_with_eq_deletes(&["eq-a.parquet", "eq-b.parquet"]);
-        let filter = DeleteFilter::new(Runtime::current());
+        let filter = DeleteFilter::new();
 
         insert_set(&filter, "eq-a.parquet", EqDeleteSet {
             keys: EqDeleteKeySet::from_iter([EqDeleteKey(vec![Some(Datum::long(1))])]),
@@ -811,7 +835,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_build_equality_delete_sets_same_layout_unioned() {
         let task = task_with_eq_deletes(&["eq-a.parquet", "eq-b.parquet"]);
-        let filter = DeleteFilter::new(Runtime::current());
+        let filter = DeleteFilter::new();
 
         let fields = vec![("id".to_string(), 1, Type::Primitive(PrimitiveType::Long))];
         insert_set(&filter, "eq-a.parquet", EqDeleteSet {

@@ -166,7 +166,7 @@ impl FileScanTaskReader {
         let should_load_page_index = (self.row_selection_enabled && task.predicate().is_some())
             || !task.deletes().is_empty();
 
-        let delete_filter_rx = self
+        let delete_filter = self
             .delete_file_loader
             .load_deletes(task.deletes(), task.schema_ref());
 
@@ -506,7 +506,7 @@ impl FileScanTaskReader {
             record_batch_stream_builder = record_batch_stream_builder.with_batch_size(batch_size);
         }
 
-        let delete_filter = delete_filter_rx.await.unwrap()?;
+        let delete_filter = delete_filter.await??;
         let eq_delete_sets = delete_filter.build_equality_delete_sets(&task).await?;
 
         // Equality deletes are applied as a row-filter predicate based on a hash-set (see below),

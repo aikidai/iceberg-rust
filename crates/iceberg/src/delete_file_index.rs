@@ -17,18 +17,19 @@
 
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
-use futures::StreamExt;
-use futures::channel::mpsc::{Sender, channel};
 use tokio::sync::Notify;
 
 use crate::error::invalid_data;
 use crate::metadata_columns::RESERVED_FIELD_ID_DELETE_FILE_PATH;
-use crate::runtime::Runtime;
 use crate::scan::{DeleteFileContext, FileScanTaskDeleteFile};
 use crate::spec::{DataContentType, DataFile, DataFileFormat, PrimitiveLiteral, Struct};
-use crate::{Error, Result};
+use crate::{Error, ErrorKind, Result};
+
+/// Building an index panics on a delete file whose path ends with this.
+#[cfg(test)]
+pub(crate) const PANIC_WHEN_INDEXED: &str = ".panic-when-indexed";
 
 /// Index of delete files
 #[derive(Debug, Clone)]
@@ -95,55 +96,63 @@ pub(crate) fn referenced_data_file(data_file: &DataFile) -> Option<String> {
     }
 }
 
-/// Rebuilds an owned `Error` from the boxed `Error` cached in `DeleteFileIndexState::Failed`.
-/// `Error` isn't `Clone`, so each waiter gets its own copy of the kind and message rather than
-/// sharing the original's backtrace and source chain.
-fn clone_failed_index_error(err: &Error) -> Error {
-    Error::new(err.kind(), err.message().to_string())
+/// Fills a [`DeleteFileIndex`]. If it is dropped before that, for example by a panic, the index
+/// reports a failure to everyone who waits for it.
+pub(crate) struct DeleteFileIndexBuilder {
+    state: Arc<RwLock<DeleteFileIndexState>>,
+}
+
+impl DeleteFileIndexBuilder {
+    /// Completes the index with all the delete files of the scan.
+    pub(crate) fn finish(self, files: Vec<DeleteFileContext>) {
+        self.set(match PopulatedDeleteFileIndex::new(files) {
+            Ok(index) => DeleteFileIndexState::Populated(Box::new(index)),
+            Err(err) => DeleteFileIndexState::Failed(Box::new(err)),
+        });
+    }
+
+    pub(crate) fn fail(self, error: &Error) {
+        self.set(DeleteFileIndexState::Failed(Box::new(error.duplicate())));
+    }
+
+    /// Does nothing if the index is already complete or failed.
+    fn set(&self, new_state: DeleteFileIndexState) {
+        // This also runs while unwinding from a panic, where a second panic would abort.
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if let DeleteFileIndexState::Populating(notify) = &*state {
+            let notify = notify.clone();
+            *state = new_state;
+            drop(state);
+            notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for DeleteFileIndexBuilder {
+    fn drop(&mut self) {
+        let error = Error::new(
+            ErrorKind::Unexpected,
+            "Indexing the delete files stopped before it was complete",
+        );
+        self.set(DeleteFileIndexState::Failed(Box::new(error)));
+    }
 }
 
 impl DeleteFileIndex {
-    /// create a new `DeleteFileIndex` along with the sender that populates it with delete files
+    /// Creates a `DeleteFileIndex` along with the builder that fills it.
     ///
     /// With `ignore_file_sizes`, the delete files it returns carry no file size.
-    pub(crate) fn new(
-        runtime: Runtime,
-        ignore_file_sizes: bool,
-    ) -> (DeleteFileIndex, Sender<DeleteFileContext>) {
-        // TODO: what should the channel limit be?
-        let (tx, rx) = channel(10);
-        let notify = Arc::new(Notify::new());
-        let state = Arc::new(RwLock::new(DeleteFileIndexState::Populating(
-            notify.clone(),
-        )));
-        let delete_file_stream = rx.boxed();
-
-        runtime.io().spawn({
-            let state = state.clone();
-            async move {
-                let delete_files: Vec<DeleteFileContext> =
-                    delete_file_stream.collect::<Vec<_>>().await;
-
-                let new_state = match PopulatedDeleteFileIndex::new(delete_files) {
-                    Ok(index) => DeleteFileIndexState::Populated(Box::new(index)),
-                    Err(err) => DeleteFileIndexState::Failed(Box::new(err)),
-                };
-
-                {
-                    let mut guard = state.write().unwrap();
-                    *guard = new_state;
-                }
-                notify.notify_waiters();
-            }
-        });
-
-        (
-            DeleteFileIndex {
-                state,
-                ignore_file_sizes,
-            },
-            tx,
-        )
+    pub(crate) fn new(ignore_file_sizes: bool) -> (DeleteFileIndex, DeleteFileIndexBuilder) {
+        let populating = DeleteFileIndexState::Populating(Arc::new(Notify::new()));
+        let state = Arc::new(RwLock::new(populating));
+        let builder = DeleteFileIndexBuilder {
+            state: state.clone(),
+        };
+        let index = DeleteFileIndex {
+            state,
+            ignore_file_sizes,
+        };
+        (index, builder)
     }
 
     /// Gets all the delete files that apply to the specified data file.
@@ -169,7 +178,7 @@ impl DeleteFileIndex {
                     return self.deletes_from(index, data_file, seq_num);
                 }
                 DeleteFileIndexState::Failed(err) => {
-                    return Err(clone_failed_index_error(err));
+                    return Err(err.duplicate());
                 }
             }
         };
@@ -179,7 +188,7 @@ impl DeleteFileIndex {
         let guard = self.state.read().unwrap();
         match guard.deref() {
             DeleteFileIndexState::Populated(index) => self.deletes_from(index, data_file, seq_num),
-            DeleteFileIndexState::Failed(err) => Err(clone_failed_index_error(err)),
+            DeleteFileIndexState::Failed(err) => Err(err.duplicate()),
             DeleteFileIndexState::Populating(_) => {
                 unreachable!("Cannot still be Populating after being notified")
             }
@@ -234,6 +243,8 @@ impl PopulatedDeleteFileIndex {
 
             let data_file = arc_ctx.manifest_entry.data_file();
             let partition = data_file.partition();
+            #[cfg(test)]
+            assert!(!data_file.file_path().ends_with(PANIC_WHEN_INDEXED));
 
             match arc_ctx.manifest_entry.content_type() {
                 DataContentType::PositionDeletes => {
@@ -1423,25 +1434,17 @@ mod tests {
         let dv_1 = build_deletion_vector(data_file.file_path(), &partition, spec_id);
         let dv_2 = build_deletion_vector(data_file.file_path(), &partition, spec_id);
 
-        let (index, mut tx) = DeleteFileIndex::new(Runtime::current(), false);
-        tx.try_send(DeleteFileContext {
-            manifest_entry: build_added_manifest_entry(5, &dv_1).into(),
+        let (index, builder) = DeleteFileIndex::new(false);
+        let mut waiter = Box::pin(index.get_deletes_for_data_file(&data_file, Some(0)));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        let contexts = [(5, &dv_1), (6, &dv_2)].map(|(sequence_number, dv)| DeleteFileContext {
+            manifest_entry: build_added_manifest_entry(sequence_number, dv).into(),
             partition_spec_id: spec_id,
             partition_spec: None,
-        })
-        .unwrap();
-        tx.try_send(DeleteFileContext {
-            manifest_entry: build_added_manifest_entry(6, &dv_2).into(),
-            partition_spec_id: spec_id,
-            partition_spec: None,
-        })
-        .unwrap();
-        drop(tx);
+        });
+        builder.finish(contexts.into());
 
-        let err = index
-            .get_deletes_for_data_file(&data_file, Some(0))
-            .await
-            .unwrap_err();
+        let err = waiter.await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.message().contains("multiple deletion vectors"));
 
@@ -1455,6 +1458,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_index_that_is_never_built_fails_its_waiters() {
+        let data_file = build_unpartitioned_data_file();
+        let (index, builder) = DeleteFileIndex::new(false);
+        let mut waiter = Box::pin(index.get_deletes_for_data_file(&data_file, Some(0)));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        drop(builder);
+        assert_eq!(waiter.await.unwrap_err().kind(), ErrorKind::Unexpected);
+    }
+
+    #[tokio::test]
     async fn test_delete_file_index_drops_file_sizes_only_when_ignoring_them() {
         let data_file = build_unpartitioned_data_file();
         let deletes = [
@@ -1463,18 +1476,14 @@ mod tests {
         ];
 
         for (ignore_file_sizes, expected) in [(false, Some(100)), (true, None)] {
-            let (index, mut tx) = DeleteFileIndex::new(Runtime::current(), ignore_file_sizes);
-            for delete in &deletes {
-                tx.try_send(DeleteFileContext {
-                    manifest_entry: build_added_manifest_entry(1, delete).into(),
-                    partition_spec_id: 0,
-                    partition_spec: unpartitioned_spec(),
-                })
-                .unwrap();
-            }
-            drop(tx);
+            let (index, builder) = DeleteFileIndex::new(ignore_file_sizes);
+            let contexts = deletes.each_ref().map(|delete| DeleteFileContext {
+                manifest_entry: build_added_manifest_entry(1, delete).into(),
+                partition_spec_id: 0,
+                partition_spec: unpartitioned_spec(),
+            });
+            builder.finish(contexts.into());
 
-            // Once before and once after the index settles into the Populated state.
             for _ in 0..2 {
                 let file_sizes: Vec<Option<u64>> = index
                     .get_deletes_for_data_file(&data_file, Some(0))
