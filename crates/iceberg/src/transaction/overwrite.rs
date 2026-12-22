@@ -210,7 +210,7 @@ mod tests {
     use crate::transaction::snapshot::merging::{MergingIntent, MergingSnapshotProducer};
     use crate::transaction::tests::{make_v2_minimal_table, make_v3_minimal_table_in_catalog};
     use crate::transaction::{ApplyTransactionAction, Transaction};
-    use crate::{Catalog, ErrorKind};
+    use crate::{Catalog, ErrorKind, TableCreation};
 
     async fn current_manifest_entries(table: &Table) -> Vec<(ManifestStatus, String)> {
         let snapshot = table.metadata().current_snapshot().unwrap();
@@ -404,6 +404,7 @@ mod tests {
             delete_manifest(&table.manifest_list_reader(snapshot).load().await.unwrap());
         assert_eq!(preserved, original);
     }
+
     #[tokio::test]
     async fn test_overwrite_requires_the_given_snapshot() {
         let catalog = new_memory_catalog().await;
@@ -446,5 +447,35 @@ mod tests {
             .commit(&catalog)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_commit_rejects_a_recreated_table() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let metadata = table.metadata();
+        let creation = TableCreation::builder()
+            .name(table.identifier().name().to_string())
+            .schema((**metadata.current_schema()).clone())
+            .partition_spec((**metadata.default_partition_spec()).clone())
+            .build();
+        let tx = Transaction::new(&table);
+        let tx = tx
+            .overwrite()
+            .add_data_files([data_file(&table, "test/a.parquet", 1)])
+            .require_snapshot(None)
+            .apply(tx)
+            .unwrap();
+
+        catalog.drop_table(table.identifier()).await.unwrap();
+        catalog
+            .create_table(table.identifier().namespace(), creation)
+            .await
+            .unwrap();
+
+        let err = tx.commit(&catalog).await.err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        let current = catalog.load_table(table.identifier()).await.unwrap();
+        assert!(current.metadata().current_snapshot().is_none());
     }
 }

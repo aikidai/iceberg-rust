@@ -255,6 +255,14 @@ impl Transaction {
     async fn do_commit(&mut self, catalog: &dyn Catalog) -> Result<Table> {
         let refreshed = catalog.load_table(self.table.identifier()).await?;
 
+        if self.table.metadata().uuid() != refreshed.metadata().uuid() {
+            return Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                "The table was replaced by another table with the same name",
+            )
+            .with_context("table", self.table.identifier().to_string()));
+        }
+
         if self.table.metadata() != refreshed.metadata()
             || self.table.metadata_location() != refreshed.metadata_location()
         {
