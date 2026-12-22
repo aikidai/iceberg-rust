@@ -197,6 +197,7 @@ impl TableBuilder {
             runtime,
             encryption_manager,
             labels,
+            staged_on: None,
         })
     }
 }
@@ -213,9 +214,25 @@ pub struct Table {
     runtime: Runtime,
     encryption_manager: Option<Arc<EncryptionManager>>,
     labels: Option<Labels>,
+    staged_on: Option<TableMetadataRef>,
 }
 
 impl Table {
+    /// Marks the difference to `committed` as changes that a transaction has yet to commit.
+    pub(crate) fn staged_on(mut self, committed: TableMetadataRef) -> Self {
+        self.staged_on = Some(committed);
+        self
+    }
+
+    /// Whether the snapshot was added by the transaction that is being committed.
+    pub(crate) fn is_staged(&self, snapshot_id: i64) -> bool {
+        self.staged_on.as_ref().is_some_and(|committed| {
+            // The snapshot of an older file can have been expired.
+            self.metadata.snapshot_by_id(snapshot_id).is_some()
+                && committed.snapshot_by_id(snapshot_id).is_none()
+        })
+    }
+
     /// Sets the [`Table`] labels and returns an updated instance.
     pub(crate) fn with_labels(mut self, labels: Option<Labels>) -> Self {
         self.labels = labels;

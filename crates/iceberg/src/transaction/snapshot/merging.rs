@@ -143,13 +143,6 @@ impl MergingIntent {
         let Some(planned) = self.planned_snapshot else {
             return Ok(());
         };
-        let moved_rows = if self.added_data_files.is_empty() {
-            MovedRows::None
-        } else if self.keep_sequence_number {
-            MovedRows::PlannedSequenceNumber
-        } else {
-            MovedRows::NewSequenceNumber
-        };
         let changed: Vec<DataFile> = removed_data_files
             .iter()
             .chain(&with_deleted_rows)
@@ -166,7 +159,15 @@ impl MergingIntent {
             .chain(removed_data_files)
             .cloned()
             .collect();
-        validate_planned_files(table, planned, &already_live).await?;
+        let moves_rows = !self.added_data_files.is_empty();
+        let newest = validate_planned_files(table, planned, &already_live, moves_rows).await?;
+        let moved_rows = if !moves_rows {
+            MovedRows::None
+        } else if self.keep_sequence_number {
+            MovedRows::PlannedSequenceNumber { newest }
+        } else {
+            MovedRows::NewSequenceNumber
+        };
         validate_no_new_deletes(table, planned, &changed, &self.added_data_files, moved_rows).await
     }
 }

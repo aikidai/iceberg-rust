@@ -390,7 +390,8 @@ impl Transaction {
                 action_commit,
                 &mut existing_updates,
                 &mut existing_requirements,
-            )?;
+            )?
+            .staged_on(self.table.metadata_ref());
         }
 
         if requires_base_metadata {

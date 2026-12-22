@@ -25,7 +25,8 @@ use super::manifest_filter::RemovedFileIdentity;
 use super::{current_manifests, snapshot_manifests};
 use crate::error::{Result, invalid_data};
 use crate::spec::{
-    DataContentType, DataFile, DataFileFormat, FormatVersion, ManifestContentType, TableMetadata,
+    DataContentType, DataFile, DataFileFormat, FormatVersion, ManifestContentType, ManifestEntry,
+    TableMetadata,
 };
 use crate::table::Table;
 use crate::{CommitErrorKind, Error, ErrorKind};
@@ -90,20 +91,25 @@ pub(crate) fn conflict(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Commit(CommitErrorKind::Conflict), message)
 }
 
-/// Fails unless all of `files`, which are in the current snapshot, were in `planned` already.
+/// Fails unless each of `files`, which are in the current snapshot, was in `planned` already or
+/// was added by an earlier action of the same transaction. Returns the newest data sequence
+/// number of the latter.
 ///
-/// Rows of a newer file may already differ from what the commit was planned on.
+/// Rows of another newer file may already differ from what the commit was planned on. With
+/// `moves_rows`, the commit writes rows of `files` to other files.
 pub(crate) async fn validate_planned_files(
     table: &Table,
     planned: PlannedSnapshot,
     files: &[DataFile],
-) -> Result<()> {
+    moves_rows: bool,
+) -> Result<Option<i64>> {
     let metadata = table.metadata();
     if files.is_empty() || planned.is_current(metadata) {
-        return Ok(());
+        return Ok(None);
     }
     planned.require_ancestor(metadata)?;
     let mut newer: HashSet<&str> = files.iter().map(|file| file.file_path()).collect();
+    let file_count = newer.len();
     if let Some(snapshot) = planned.id.and_then(|id| metadata.snapshot_by_id(id)) {
         let manifests = snapshot_manifests(table, snapshot)
             .await?
@@ -116,8 +122,42 @@ pub(crate) async fn validate_planned_files(
             newer.remove(entry.file_path());
         }
     }
+    let has_row_ids = |id: Option<i64>| {
+        id.and_then(|id| metadata.snapshot_by_id(id))
+            .is_some_and(|snapshot| snapshot.first_row_id().is_some())
+    };
+    if moves_rows
+        && newer.len() < file_count
+        && !has_row_ids(planned.id)
+        && has_row_ids(metadata.current_snapshot_id())
+    {
+        return Err(conflict(
+            "The table's rows got their row IDs after the snapshot this commit was planned \
+             against, so the rewritten rows would lose them",
+        ));
+    }
+    let mut newest_staged = None;
+    if !newer.is_empty() {
+        let manifests = current_manifests(table)
+            .await?
+            .into_iter()
+            .filter(|manifest| {
+                manifest.content == ManifestContentType::Data
+                    && table.is_staged(manifest.added_snapshot_id)
+            });
+        let paths = newer.clone();
+        let entries = live_entries(table, manifests, |entry| {
+            paths.contains(entry.file_path())
+                && entry.snapshot_id().is_some_and(|id| table.is_staged(id))
+        });
+        pin_mut!(entries);
+        while let Some(entry) = entries.try_next().await? {
+            newer.remove(entry.file_path());
+            newest_staged = newest_staged.max(entry.sequence_number());
+        }
+    }
     match newer.into_iter().min() {
-        None => Ok(()),
+        None => Ok(newest_staged),
         Some(path) => Err(conflict(format!(
             "Data file {path} was added after the snapshot this commit was planned against"
         ))),
@@ -134,7 +174,10 @@ pub(crate) enum MovedRows {
     NewSequenceNumber,
     /// Rows are written with the sequence number of the planned snapshot, so that the equality
     /// deletes committed after it still apply to them.
-    PlannedSequenceNumber,
+    PlannedSequenceNumber {
+        /// Some of the rows are in files with this data sequence number, which is newer.
+        newest: Option<i64>,
+    },
 }
 
 /// Fails if deletes for `changed` data files were committed after `planned`.
@@ -156,19 +199,6 @@ pub(crate) async fn validate_no_new_deletes(
     }
     planned.require_ancestor(metadata)?;
 
-    if moved_rows != MovedRows::None {
-        let has_row_ids = |id: Option<i64>| {
-            id.and_then(|id| metadata.snapshot_by_id(id))
-                .is_some_and(|snapshot| snapshot.first_row_id().is_some())
-        };
-        if !has_row_ids(planned.id) && has_row_ids(metadata.current_snapshot_id()) {
-            return Err(conflict(
-                "The table's rows got their row IDs after the snapshot this commit was planned \
-                 against, so the rewritten rows would lose them",
-            ));
-        }
-    }
-
     let paths: HashSet<&str> = changed.iter().map(|file| file.file_path()).collect();
     let manifests = current_manifests(table)
         .await?
@@ -187,7 +217,7 @@ pub(crate) async fn validate_no_new_deletes(
         let delete = entry.data_file();
         let conflicts = match (delete.content_type(), single_data_file(delete)) {
             (DataContentType::EqualityDeletes, _) => {
-                equality_delete_conflicts(metadata, delete, changed, added, moved_rows)
+                equality_delete_conflicts(metadata, &entry, changed, added, moved_rows)
             }
             (_, Some(path)) => paths.contains(path.as_str()),
             (_, None) => changed.iter().any(|file| same_partition(file, delete)),
@@ -204,11 +234,13 @@ pub(crate) async fn validate_no_new_deletes(
 
 fn equality_delete_conflicts(
     metadata: &TableMetadata,
-    delete: &DataFile,
+    delete: &ManifestEntry,
     changed: &[DataFile],
     added: &[DataFile],
     moved_rows: MovedRows,
 ) -> bool {
+    let sequence_number = delete.sequence_number();
+    let delete = delete.data_file();
     let is_global = metadata
         .partition_spec_by_id(delete.partition_spec_id)
         .is_none_or(|spec| spec.is_unpartitioned());
@@ -218,13 +250,16 @@ fn equality_delete_conflicts(
         MovedRows::NewSequenceNumber => is_global || applies_to(changed),
         // A partitioned delete only applies to files of its own spec, so moving rows into or
         // out of that spec changes whether it applies to them.
-        MovedRows::PlannedSequenceNumber => {
-            !is_global
-                && (applies_to(changed) || applies_to(added))
-                && changed
+        MovedRows::PlannedSequenceNumber { newest } => {
+            let is_older_than_rows = newest.is_some() && sequence_number <= newest;
+            let changes_spec = || {
+                changed
                     .iter()
                     .chain(added)
                     .any(|file| file.partition_spec_id != delete.partition_spec_id)
+            };
+            (is_older_than_rows && (is_global || applies_to(added)))
+                || (!is_global && (applies_to(changed) || applies_to(added)) && changes_spec())
         }
     }
 }
