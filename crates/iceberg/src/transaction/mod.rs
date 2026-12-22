@@ -70,7 +70,7 @@ use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWi
 pub use update_schema::AddColumn;
 
 use crate::error::Result;
-use crate::spec::TableProperties;
+use crate::spec::{PartitionSpecRef, TableProperties};
 use crate::table::Table;
 use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
@@ -88,7 +88,7 @@ use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdat
 pub struct Transaction {
     table: Table,
     actions: Vec<TransactionActionEntry>,
-    required_default_spec_id: Option<i32>,
+    required_default_spec: Option<PartitionSpecRef>,
 }
 
 impl Transaction {
@@ -97,7 +97,7 @@ impl Transaction {
         Self {
             table: table.clone(),
             actions: vec![],
-            required_default_spec_id: None,
+            required_default_spec: None,
         }
     }
 
@@ -108,7 +108,7 @@ impl Transaction {
     ///
     /// The commit fails with [`ErrorKind::PreconditionFailed`] if another spec is the default.
     pub fn require_default_partition_spec(mut self) -> Self {
-        self.required_default_spec_id = Some(self.table.metadata().default_partition_spec_id());
+        self.required_default_spec = Some(self.table.metadata().default_partition_spec().clone());
         self
     }
 
@@ -286,15 +286,18 @@ impl Transaction {
         let mut current_table = self.table.clone();
         let mut existing_updates: Vec<TableUpdate> = vec![];
         let mut existing_requirements: Vec<TableRequirement> = vec![];
-        if let Some(default_spec_id) = self.required_default_spec_id {
-            if refreshed.metadata().default_partition_spec_id() != default_spec_id {
+        if let Some(spec) = &self.required_default_spec {
+            // The id of a removed spec can be used again.
+            if refreshed.metadata().default_partition_spec() != spec {
                 return Err(Error::new(
                     ErrorKind::PreconditionFailed,
                     "The table's default partition spec changed after the transaction started",
                 )
                 .with_context("table", self.table.identifier().to_string()));
             }
-            existing_requirements.push(TableRequirement::DefaultSpecIdMatch { default_spec_id });
+            existing_requirements.push(TableRequirement::DefaultSpecIdMatch {
+                default_spec_id: spec.spec_id(),
+            });
         }
 
         for entry in self.actions.iter_mut() {
@@ -881,6 +884,59 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::PreconditionFailed, "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_require_default_partition_spec_with_reused_id() {
+        let table = with_bucket_partition_spec(make_v2_minimal_table());
+        let spec_id = table.metadata().default_partition_spec_id();
+        let other = PartitionSpec::builder(table.metadata().current_schema().clone())
+            .add_partition_field("y", "y", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_unbound();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .set_default_partition_spec(0)
+            .unwrap()
+            .remove_partition_specs(&[spec_id])
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata
+            .into_builder(None)
+            .add_default_partition_spec(other)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        assert_eq!(metadata.default_partition_spec_id(), spec_id);
+        let changed = table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
+        let mut catalog = MockCatalog::new();
+        catalog.expect_load_table().returning_st(move |_| {
+            let changed = changed.clone();
+            Box::pin(async move { Ok(changed) })
+        });
+
+        let tx = Transaction::new(&table).require_default_partition_spec();
+        let action = tx
+            .fast_append()
+            .add_data_files([data_file(&table, "test/a.parquet", 1)]);
+        let error = action
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PreconditionFailed, "{error}");
     }
 
     #[tokio::test]
