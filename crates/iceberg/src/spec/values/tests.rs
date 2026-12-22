@@ -2730,3 +2730,54 @@ fn avro_bytes_timestamp_from_date() {
         &PrimitiveType::TimestampNs,
     );
 }
+
+#[test]
+fn test_values_without_a_calendar_representation() {
+    use crate::spec::Transform;
+    use crate::transform::create_transform_function;
+
+    let cases = [
+        (PrimitiveType::Date, Literal::int(i32::MAX)),
+        (PrimitiveType::Date, Literal::int(i32::MIN)),
+        (PrimitiveType::Time, Literal::long(-1)),
+        (PrimitiveType::Time, Literal::long(86_400_000_000i64)),
+        (PrimitiveType::Time, Literal::long(i64::MAX)),
+        (PrimitiveType::Timestamp, Literal::long(i64::MAX)),
+        (PrimitiveType::Timestamp, Literal::long(i64::MIN)),
+        (PrimitiveType::Timestamptz, Literal::long(i64::MAX)),
+        (PrimitiveType::Timestamptz, Literal::long(i64::MIN)),
+    ];
+    for (primitive, literal) in cases {
+        let r#type = Primitive(primitive.clone());
+        let raw = match &literal {
+            Literal::Primitive(PrimitiveLiteral::Int(value)) => value.to_string(),
+            Literal::Primitive(PrimitiveLiteral::Long(value)) => value.to_string(),
+            _ => unreachable!(),
+        };
+        let error = literal.clone().try_into_json(&r#type).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DataInvalid);
+        let datum = Datum::new(primitive.clone(), literal.as_primitive_literal().unwrap());
+        assert_eq!(datum.to_string(), raw);
+        assert_eq!(
+            Transform::Identity.to_human_string(&r#type, Some(&literal)),
+            raw
+        );
+        for transform in [Transform::Year, Transform::Month] {
+            if primitive != PrimitiveType::Time {
+                let function = create_transform_function(&transform).unwrap();
+                let error = function.transform_literal(&datum).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::DataInvalid);
+            }
+        }
+    }
+    for transform in [Transform::Year, Transform::Month, Transform::Hour] {
+        for ordinal in [i32::MIN, i32::MAX] {
+            transform.to_human_string(&Primitive(PrimitiveType::Int), Some(&Literal::int(ordinal)));
+        }
+    }
+    let day = Transform::Day.to_human_string(
+        &Primitive(PrimitiveType::Date),
+        Some(&Literal::int(i32::MAX)),
+    );
+    assert_eq!(day, i32::MAX.to_string());
+}

@@ -18,6 +18,7 @@
 //! Literal values in Iceberg
 
 use std::any::Any;
+use std::fmt::Display;
 use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
@@ -52,6 +53,10 @@ pub enum Literal {
     /// Both the key field and value field each have an integer id that is unique in the table schema.
     /// Map keys are required and map values can be either optional or required. Both map keys and map values may be any type, including nested types.
     Map(Map),
+}
+
+fn out_of_range(r#type: &PrimitiveType, value: impl Display) -> Error {
+    invalid_data!("{value} is out of range for {}", r#type)
 }
 
 impl Literal {
@@ -649,18 +654,24 @@ impl Literal {
                     }
                 }
                 (PrimitiveType::Date, PrimitiveLiteral::Int(val)) => {
-                    Ok(JsonValue::String(date::days_to_date(val).to_string()))
+                    let date =
+                        date::days_to_date(val).ok_or_else(|| out_of_range(prim_type, val))?;
+                    Ok(JsonValue::String(date.to_string()))
                 }
-                (PrimitiveType::Time, PrimitiveLiteral::Long(val)) => Ok(JsonValue::String(
-                    time::microseconds_to_time(val).to_string(),
-                )),
+                (PrimitiveType::Time, PrimitiveLiteral::Long(val)) => {
+                    let time = time::microseconds_to_time(val)
+                        .ok_or_else(|| out_of_range(prim_type, val))?;
+                    Ok(JsonValue::String(time.to_string()))
+                }
                 (PrimitiveType::Timestamp, PrimitiveLiteral::Long(val)) => Ok(JsonValue::String(
                     timestamp::microseconds_to_datetime(val)
+                        .ok_or_else(|| out_of_range(prim_type, val))?
                         .format("%Y-%m-%dT%H:%M:%S%.f")
                         .to_string(),
                 )),
                 (PrimitiveType::Timestamptz, PrimitiveLiteral::Long(val)) => Ok(JsonValue::String(
                     timestamptz::microseconds_to_datetimetz(val)
+                        .ok_or_else(|| out_of_range(prim_type, val))?
                         .format("%Y-%m-%dT%H:%M:%S%.f+00:00")
                         .to_string(),
                 )),

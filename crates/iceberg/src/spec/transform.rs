@@ -230,7 +230,10 @@ impl Transform {
     ///
     /// Mirrors the output of `TransformUtil.humanYear`.
     fn human_year(year_ordinal: i32) -> String {
-        format!("{:04}", UNIX_EPOCH_YEAR + year_ordinal)
+        format!(
+            "{:04}",
+            i64::from(UNIX_EPOCH_YEAR) + i64::from(year_ordinal)
+        )
     }
 
     /// Formats a month ordinal, the number of months since 1970-01, as `yyyy-MM`.
@@ -253,10 +256,12 @@ impl Transform {
     /// Mirrors the output of `TransformUtil.humanDay`. Like the Java `Days`
     /// transform, whose signature is `toHumanString(Type alwaysDate, Integer
     /// value)`, this ignores the declared field type rather than relying on it being
-    /// `date`.
+    /// `date`. An ordinal that no date can represent is formatted as a number.
     fn human_day(day_ordinal: i32) -> String {
-        let date = date::days_to_date(day_ordinal);
-        format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
+        match date::days_to_date(day_ordinal) {
+            Some(date) => format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day()),
+            None => day_ordinal.to_string(),
+        }
     }
 
     /// Formats an hour ordinal, the number of hours since 1970-01-01T00:00:00Z,
