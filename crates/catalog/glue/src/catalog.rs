@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use async_trait::async_trait;
+use aws_config::SdkConfig;
 use aws_sdk_glue::operation::create_table::CreateTableError;
 use aws_sdk_glue::operation::delete_table::DeleteTableError;
 use aws_sdk_glue::operation::get_table::GetTableError;
@@ -65,6 +66,19 @@ pub struct GlueCatalogBuilder {
     storage_factory: Option<Arc<dyn StorageFactory>>,
     kms_client_factory: Option<Arc<dyn KmsClientFactory>>,
     runtime: Option<Runtime>,
+    sdk_config: Option<SdkConfig>,
+}
+
+impl GlueCatalogBuilder {
+    /// Use an existing AWS configuration for requests to Glue, instead of creating one from the
+    /// environment and the catalog properties. The `uri` property still replaces its endpoint.
+    ///
+    /// Storage access is not affected. It is configured by the catalog properties and
+    /// [`with_storage_factory`](CatalogBuilder::with_storage_factory).
+    pub fn with_sdk_config(mut self, sdk_config: SdkConfig) -> Self {
+        self.sdk_config = Some(sdk_config);
+        self
+    }
 }
 
 impl CatalogBuilder for GlueCatalogBuilder {
@@ -110,6 +124,7 @@ impl CatalogBuilder for GlueCatalogBuilder {
                 self.storage_factory,
                 runtime,
                 kms_client,
+                self.sdk_config,
             )
             .await
         }
@@ -157,8 +172,9 @@ impl GlueCatalog {
         storage_factory: Option<Arc<dyn StorageFactory>>,
         runtime: Runtime,
         kms_client: Option<Arc<dyn KeyManagementClient>>,
+        sdk_config: Option<SdkConfig>,
     ) -> Result<Self> {
-        let sdk_config = create_sdk_config(&props, properties.uri.as_ref()).await;
+        let sdk_config = create_sdk_config(&props, properties.uri.as_ref(), sdk_config).await;
         let mut file_io_props = props;
         if !file_io_props.contains_key(S3_ACCESS_KEY_ID)
             && let Some(access_key_id) = file_io_props.get(AWS_ACCESS_KEY_ID)
@@ -226,7 +242,7 @@ impl GlueCatalog {
     /// - Failure to validate the namespace.
     /// - The table or its namespace does not exist (`TableNotFound`).
     /// - Failure to retrieve the table from the Glue Catalog.
-    /// - Absence of metadata location information in the table's properties.
+    /// - The entry has no metadata location (`NotIcebergTable`).
     /// - Issues reading or deserializing the table's metadata file.
     async fn load_table_with_version_id(
         &self,
@@ -645,7 +661,7 @@ impl Catalog for GlueCatalog {
     /// - Failure to validate the namespace.
     /// - The table or its namespace does not exist (`TableNotFound`).
     /// - Failure to retrieve the table from the Glue Catalog.
-    /// - Absence of metadata location information in the table's properties.
+    /// - The entry has no metadata location (`NotIcebergTable`).
     /// - Issues reading or deserializing the table's metadata file.
     async fn load_table(&self, table: &TableIdent) -> Result<Table> {
         let (table, _) = self.load_table_with_version_id(table).await?;

@@ -63,7 +63,15 @@ const ICEBERG: &str = "ICEBERG";
 pub(crate) async fn create_sdk_config(
     properties: &HashMap<String, String>,
     endpoint_uri: Option<&String>,
+    existing: Option<SdkConfig>,
 ) -> SdkConfig {
+    if let Some(existing) = existing {
+        return match endpoint_uri {
+            Some(endpoint) => existing.into_builder().endpoint_url(endpoint).build(),
+            None => existing,
+        };
+    }
+
     let mut config = aws_config::defaults(BehaviorVersion::latest());
 
     if let Some(endpoint) = endpoint_uri {
@@ -318,12 +326,12 @@ pub(crate) fn get_metadata_location(
         Some(properties) => match properties.get(METADATA_LOCATION) {
             Some(location) => Ok(location.to_string()),
             None => Err(Error::new(
-                ErrorKind::DataInvalid,
+                ErrorKind::NotIcebergTable,
                 format!("No '{METADATA_LOCATION}' set on table"),
             )),
         },
         None => Err(Error::new(
-            ErrorKind::DataInvalid,
+            ErrorKind::NotIcebergTable,
             "No 'parameters' set on table. Location of metadata is undefined",
         )),
     }
@@ -406,8 +414,9 @@ mod tests {
         let result_no_params = get_metadata_location(&None);
 
         assert_eq!(result_valid, "my_location");
-        assert!(result_missing_key.is_err());
-        assert!(result_no_params.is_err());
+        for result in [result_missing_key, result_no_params] {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::NotIcebergTable);
+        }
 
         Ok(())
     }
@@ -597,7 +606,8 @@ mod tests {
         let properties = HashMap::new();
         let endpoint_url = "http://custom_url:5001";
 
-        let sdk_config = create_sdk_config(&properties, Some(&endpoint_url.to_string())).await;
+        let sdk_config =
+            create_sdk_config(&properties, Some(&endpoint_url.to_string()), None).await;
 
         let result = sdk_config.endpoint_url().unwrap();
 
@@ -617,7 +627,7 @@ mod tests {
             (AWS_SESSION_TOKEN.to_string(), "my-token".to_string()),
         ]);
 
-        let sdk_config = create_sdk_config(&properties, None).await;
+        let sdk_config = create_sdk_config(&properties, None, None).await;
 
         let region = sdk_config.region().unwrap().as_ref();
         let credentials = sdk_config
@@ -631,5 +641,22 @@ mod tests {
         assert_eq!("my-access-id", credentials.access_key_id());
         assert_eq!("my-secret-key", credentials.secret_access_key());
         assert_eq!("my-token", credentials.session_token().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_existing_config_is_used_except_for_the_endpoint() {
+        let existing = SdkConfig::builder()
+            .region(Region::new("eu-north-1"))
+            .endpoint_url("http://existing")
+            .build();
+        let properties = HashMap::from([(AWS_REGION_NAME.to_string(), "us-east-1".to_string())]);
+        for (uri, endpoint) in [
+            (None, "http://existing"),
+            (Some("http://uri".to_string()), "http://uri"),
+        ] {
+            let config = create_sdk_config(&properties, uri.as_ref(), Some(existing.clone())).await;
+            assert_eq!(config.region().unwrap().as_ref(), "eu-north-1");
+            assert_eq!(config.endpoint_url(), Some(endpoint));
+        }
     }
 }
