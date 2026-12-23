@@ -247,6 +247,7 @@ enum Change {
     Schema,
     PartitionSpec,
     Expiry,
+    Rollback,
 }
 
 impl Change {
@@ -257,12 +258,13 @@ impl Change {
         Change::RowDelta,
         Change::Rewrite,
     ];
-    const WITHOUT_SNAPSHOT: [Change; 5] = [
+    const WITHOUT_SNAPSHOT: [Change; 6] = [
         Change::Upgrade,
         Change::Properties,
         Change::Schema,
         Change::PartitionSpec,
         Change::Expiry,
+        Change::Rollback,
     ];
 
     /// A table with ids 1 and 2, a transaction, and the ids after its commit.
@@ -277,6 +279,10 @@ impl Change {
             t.table = empty_commit(&t.catalog, &t.table).await;
         }
         let old = t.append(&[(1, "a"), (2, "b")]).await;
+        let first = t.table.metadata().current_snapshot_id().unwrap();
+        if matches!(self, Change::Rollback) {
+            t.append(&[(4, "d")]).await;
+        }
         let schema = t.table.metadata().current_schema().clone();
         let new = t.write(schema, None, vec![t.batch(&[(3, "c")])]).await;
         let planned = t.table.metadata().current_snapshot_id();
@@ -327,6 +333,7 @@ impl Change {
                 let action = tx.expire_snapshots().expire_older_than_ms(i64::MAX);
                 (action.retain_last(1).apply(tx), vec![1, 2])
             }
+            Change::Rollback => (tx.rollback_to_snapshot(first).apply(tx), vec![1, 2]),
             Change::Upgrade => {
                 let action = tx.upgrade_table_version();
                 let action = action.set_format_version(FormatVersion::V3);
@@ -360,6 +367,7 @@ impl Change {
                 | Change::Schema
                 | Change::PartitionSpec
                 | Change::Expiry
+                | Change::Rollback
         )
     }
 

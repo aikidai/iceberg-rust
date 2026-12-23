@@ -3626,6 +3626,9 @@ pub fn iceberg::transaction::RewriteFilesAction::set_commit_uuid(self, commit_uu
 pub fn iceberg::transaction::RewriteFilesAction::set_snapshot_properties(self, snapshot_properties: std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>) -> Self
 impl core::clone::Clone for iceberg::transaction::RewriteFilesAction
 pub fn iceberg::transaction::RewriteFilesAction::clone(&self) -> iceberg::transaction::RewriteFilesAction
+pub struct iceberg::transaction::RollbackAction
+impl core::clone::Clone for iceberg::transaction::RollbackAction
+pub fn iceberg::transaction::RollbackAction::clone(&self) -> iceberg::transaction::RollbackAction
 pub struct iceberg::transaction::RowDeltaAction
 impl iceberg::transaction::RowDeltaAction
 pub fn iceberg::transaction::RowDeltaAction::add_data_files(self, data_files: impl core::iter::traits::collect::IntoIterator<Item = iceberg::spec::DataFile>) -> Self
@@ -3645,6 +3648,7 @@ pub fn iceberg::transaction::Transaction::overwrite(&self) -> iceberg::transacti
 pub fn iceberg::transaction::Transaction::replace_sort_order(&self) -> iceberg::transaction::ReplaceSortOrderAction
 pub fn iceberg::transaction::Transaction::require_default_partition_spec(self) -> Self
 pub fn iceberg::transaction::Transaction::rewrite_files(&self) -> iceberg::transaction::RewriteFilesAction
+pub fn iceberg::transaction::Transaction::rollback_to_snapshot(&self, snapshot_id: i64) -> iceberg::transaction::RollbackAction
 pub fn iceberg::transaction::Transaction::row_delta(&self) -> iceberg::transaction::RowDeltaAction
 pub fn iceberg::transaction::Transaction::update_location(&self) -> iceberg::transaction::UpdateLocationAction
 pub fn iceberg::transaction::Transaction::update_partition_spec(&self) -> iceberg::transaction::UpdatePartitionSpecAction

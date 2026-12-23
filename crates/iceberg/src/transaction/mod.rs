@@ -67,6 +67,7 @@ mod overwrite;
 mod rewrite_files;
 #[cfg(test)]
 mod rewrite_files_tests;
+mod rollback;
 mod row_delta;
 #[cfg(test)]
 mod row_delta_tests;
@@ -98,6 +99,7 @@ pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
 pub use crate::transaction::expired_files::ExpiredSnapshots;
 pub use crate::transaction::overwrite::OverwriteAction;
 pub use crate::transaction::rewrite_files::RewriteFilesAction;
+pub use crate::transaction::rollback::RollbackAction;
 pub use crate::transaction::row_delta::RowDeltaAction;
 use crate::transaction::snapshot::conflicts::PlannedSnapshot;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
@@ -264,6 +266,17 @@ impl Transaction {
     /// Expire snapshots from the table metadata.
     pub fn expire_snapshots(&self) -> ExpireSnapshotsAction {
         ExpireSnapshotsAction::new()
+    }
+
+    /// Creates an action that makes `snapshot_id`, an ancestor of the current snapshot, the
+    /// current one again.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails with [`CommitErrorKind::StaleSnapshot`], without retrying, if the current
+    /// snapshot changed since this transaction was created, also by an earlier action.
+    pub fn rollback_to_snapshot(&self, snapshot_id: i64) -> RollbackAction {
+        RollbackAction::new(&self.table, snapshot_id)
     }
 
     /// Commit transaction.

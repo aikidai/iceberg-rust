@@ -40,6 +40,7 @@ use crate::metadata_columns::{
 use crate::spec::{DataFile, FormatVersion, Literal, ManifestContentType, Struct, Transform};
 use crate::test_utils::lakehouse::{LineageRow, LocalTable, lineage_rows};
 use crate::transaction::{ApplyTransactionAction, Transaction};
+use crate::util::snapshot::ancestors_of;
 use crate::writer::base_writer::deletion_vector_writer::DeletionVectorWriter;
 use crate::{Catalog, CommitErrorKind, ErrorKind, TableUpdate};
 
@@ -59,9 +60,10 @@ enum Op {
     Upgrade,
     ChangeRef,
     Expire,
+    Rollback,
 }
 
-const OPS: [Op; 14] = [
+const OPS: [Op; 15] = [
     Op::Append,
     Op::Append,
     Op::Delete,
@@ -76,6 +78,7 @@ const OPS: [Op; 14] = [
     Op::Upgrade,
     Op::ChangeRef,
     Op::Expire,
+    Op::Rollback,
 ];
 
 #[derive(Clone, Debug)]
@@ -93,6 +96,7 @@ struct Seen {
     commits: usize,
     conflicts: usize,
     expired_files: usize,
+    rollbacks: usize,
 }
 
 #[derive(Clone)]
@@ -293,6 +297,23 @@ impl World {
                 let action = tx.upgrade_table_version();
                 action.set_format_version(next).apply(tx)
             }
+            Op::Rollback => {
+                let metadata = self.t.table.metadata_ref();
+                let current = metadata.current_snapshot_id()?;
+                let older = ancestors_of(&metadata, current).skip(1);
+                let target = older.map(|snapshot| snapshot.snapshot_id()).choose(rng)?;
+                let mut lost = self.rows.clone();
+                for (id, value, ..) in &self.snapshots[&target] {
+                    let change = match lost.remove(id) {
+                        None => Change::Insert(value.clone()),
+                        Some(_) => Change::Update(value.clone()),
+                    };
+                    changes.push((*id, change));
+                }
+                changes.extend(lost.into_keys().map(|id| (id, Change::Delete)));
+                self.seen.lock().unwrap().rollbacks += 1;
+                tx.rollback_to_snapshot(target).apply(tx)
+            }
             Op::EqualityDelete | Op::PositionDelete | Op::ChangeRef | Op::Expire => return None,
         };
         Some((tx.unwrap(), changes))
@@ -343,7 +364,10 @@ impl World {
             world.run(other, &mut other_rng).await;
             *slot.lock().unwrap() = Some(world);
         };
-        let conflict = ErrorKind::Commit(CommitErrorKind::Conflict);
+        let conflict = ErrorKind::Commit(match op {
+            Op::Rollback if other != Op::Expire => CommitErrorKind::StaleSnapshot,
+            _ => CommitErrorKind::Conflict,
+        });
         let context = format!("{op:?} against {other:?}, racing: {racing}");
         if op == Op::Expire {
             let catalog = self.t.racing_catalog(move |_| run_other);
@@ -359,7 +383,7 @@ impl World {
             return;
         };
         let result = if racing {
-            let catalog = if rng.random() {
+            let catalog = if rng.random() || (op, other) == (Op::Rollback, Op::Expire) {
                 self.t.racing_catalog(move |_| run_other)
             } else {
                 self.t.racing_rest_catalog(move |_| run_other)
@@ -491,10 +515,14 @@ impl World {
         let Some(snapshot) = self.t.table.metadata().current_snapshot().cloned() else {
             return;
         };
-        if self.snapshots.contains_key(&snapshot.snapshot_id()) {
+        let rows = self.t.rows().await;
+        if let Some(known) = self.snapshots.get(&snapshot.snapshot_id()) {
+            assert_eq!(&rows, known);
+            let values = rows.iter().map(|row| (row.0, row.1.clone()));
+            assert_eq!(values.collect::<BTreeMap<_, _>>(), self.rows);
+            self.lineage = rows.into_iter().map(|row| (row.0, row)).collect();
             return;
         }
-        let rows = self.t.rows().await;
         let values = rows.iter().map(|row| (row.0, row.1.clone()));
         assert_eq!(values.collect::<BTreeMap<_, _>>(), self.rows);
         assert_eq!(rows.len(), self.rows.len());
@@ -573,12 +601,14 @@ async fn run_histories(seeds: std::ops::Range<u64>) {
         total.commits += seen.commits;
         total.conflicts += seen.conflicts;
         total.expired_files += seen.expired_files;
+        total.rollbacks += seen.rollbacks;
     }
     eprintln!(
-        "{} commits, {} conflicts, {} expired files",
-        total.commits, total.conflicts, total.expired_files
+        "{} commits, {} conflicts, {} expired files, {} rollbacks",
+        total.commits, total.conflicts, total.expired_files, total.rollbacks
     );
     assert!(total.commits > 0 && total.conflicts > 0 && total.expired_files > 0);
+    assert!(total.rollbacks > 0);
 }
 
 #[tokio::test]
