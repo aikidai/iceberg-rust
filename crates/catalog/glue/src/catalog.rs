@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use async_trait::async_trait;
+use aws_config::SdkConfig;
 use aws_sdk_glue::operation::create_table::CreateTableError;
 use aws_sdk_glue::operation::delete_table::DeleteTableError;
 use aws_sdk_glue::operation::get_table::GetTableError;
@@ -65,6 +66,19 @@ pub struct GlueCatalogBuilder {
     storage_factory: Option<Arc<dyn StorageFactory>>,
     kms_client_factory: Option<Arc<dyn KmsClientFactory>>,
     runtime: Option<Runtime>,
+    sdk_config: Option<SdkConfig>,
+}
+
+impl GlueCatalogBuilder {
+    /// Use an existing AWS configuration for requests to Glue, instead of creating one from the
+    /// environment and the catalog properties. The `uri` property still replaces its endpoint.
+    ///
+    /// Storage access is not affected. It is configured by the catalog properties and
+    /// [`with_storage_factory`](CatalogBuilder::with_storage_factory).
+    pub fn with_sdk_config(mut self, sdk_config: SdkConfig) -> Self {
+        self.sdk_config = Some(sdk_config);
+        self
+    }
 }
 
 impl CatalogBuilder for GlueCatalogBuilder {
@@ -110,6 +124,7 @@ impl CatalogBuilder for GlueCatalogBuilder {
                 self.storage_factory,
                 runtime,
                 kms_client,
+                self.sdk_config,
             )
             .await
         }
@@ -157,8 +172,9 @@ impl GlueCatalog {
         storage_factory: Option<Arc<dyn StorageFactory>>,
         runtime: Runtime,
         kms_client: Option<Arc<dyn KeyManagementClient>>,
+        sdk_config: Option<SdkConfig>,
     ) -> Result<Self> {
-        let sdk_config = create_sdk_config(&props, properties.uri.as_ref()).await;
+        let sdk_config = create_sdk_config(&props, properties.uri.as_ref(), sdk_config).await;
         let mut file_io_props = props;
         if !file_io_props.contains_key(S3_ACCESS_KEY_ID)
             && let Some(access_key_id) = file_io_props.get(AWS_ACCESS_KEY_ID)
@@ -226,7 +242,7 @@ impl GlueCatalog {
     /// - Failure to validate the namespace.
     /// - The table or its namespace does not exist (`TableNotFound`).
     /// - Failure to retrieve the table from the Glue Catalog.
-    /// - Absence of metadata location information in the table's properties.
+    /// - The entry has no metadata location (`NotIcebergTable`).
     /// - Issues reading or deserializing the table's metadata file.
     async fn load_table_with_version_id(
         &self,
@@ -645,7 +661,7 @@ impl Catalog for GlueCatalog {
     /// - Failure to validate the namespace.
     /// - The table or its namespace does not exist (`TableNotFound`).
     /// - Failure to retrieve the table from the Glue Catalog.
-    /// - Absence of metadata location information in the table's properties.
+    /// - The entry has no metadata location (`NotIcebergTable`).
     /// - Issues reading or deserializing the table's metadata file.
     async fn load_table(&self, table: &TableIdent) -> Result<Table> {
         let (table, _) = self.load_table_with_version_id(table).await?;
@@ -899,6 +915,14 @@ impl Catalog for GlueCatalog {
 
         let (current_table, current_version_id) =
             self.load_table_with_version_id(&table_ident).await?;
+        if commit.required_metadata_location().is_some() && current_version_id.is_none() {
+            return Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "Glue returned no version ID, so it cannot make sure that the table did not \
+                 change since the commit was planned",
+            )
+            .with_context("table", table_ident.to_string()));
+        }
         let current_metadata_location = current_table.metadata_location_result()?.to_string();
         let base_metadata = current_table.metadata_ref();
 
@@ -942,7 +966,7 @@ impl Catalog for GlueCatalog {
         {
             let error = e.into_service_error();
             if attempts.all_rejected() {
-                return Err(match error {
+                let error = match error {
                     UpdateTableError::EntityNotFoundException(_) => Error::new(
                         ErrorKind::TableNotFound,
                         format!("Table {table_ident} is not found"),
@@ -959,7 +983,12 @@ impl Catalog for GlueCatalog {
                         ),
                     ),
                 }
-                .with_source(anyhow!("aws sdk error: {error:?}")));
+                .with_source(anyhow!("aws sdk error: {error:?}"));
+                return Err(if attempts.is_single_rejection() {
+                    error.with_commit_rejected()
+                } else {
+                    error
+                });
             }
 
             // Glue may have applied an attempt it did not reject. The SDK's
@@ -1002,7 +1031,7 @@ mod tests {
 
     use aws_sdk_glue::config::retry::RetryConfig;
     use aws_sdk_glue::config::{BehaviorVersion, Credentials, Region};
-    use iceberg::spec::{Schema, TableProperties};
+    use iceberg::spec::{Operation, Schema, Snapshot, Summary, TableProperties};
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
 
     use super::*;
@@ -1010,6 +1039,28 @@ mod tests {
     const CONFLICT: (usize, &str) = (400, "ConcurrentModificationException");
     const THROTTLED: (usize, &str) = (400, "ThrottlingException");
     const SERVER_ERROR: (usize, &str) = (500, "InternalServiceException");
+
+    fn catalog_at(url: String, file_io: FileIO) -> GlueCatalog {
+        let config = aws_sdk_glue::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("id", "secret", None, None, "test"))
+            .endpoint_url(url)
+            .retry_config(RetryConfig::standard().with_initial_backoff(Duration::from_millis(1)))
+            .build();
+        GlueCatalog {
+            name: "glue".to_string(),
+            properties: GlueCatalogProperties {
+                uri: None,
+                catalog_id: None,
+                warehouse: "memory://warehouse".to_string(),
+            },
+            client: GlueClient(aws_sdk_glue::Client::from_conf(config)),
+            file_io,
+            runtime: Runtime::current(),
+            kms_client: None,
+        }
+    }
 
     /// Commits a property update to a table in a Glue that answers
     /// `UpdateTable` with each of `responses` in turn. With `applies_first`,
@@ -1080,26 +1131,7 @@ mod tests {
                 .await;
         }
 
-        let config = aws_sdk_glue::Config::builder()
-            .behavior_version(BehaviorVersion::latest())
-            .region(Region::new("us-east-1"))
-            .credentials_provider(Credentials::new("id", "secret", None, None, "test"))
-            .endpoint_url(server.url())
-            .retry_config(RetryConfig::standard().with_initial_backoff(Duration::from_millis(1)))
-            .build();
-        let catalog = GlueCatalog {
-            name: "glue".to_string(),
-            properties: GlueCatalogProperties {
-                uri: None,
-                catalog_id: None,
-                warehouse: "memory://warehouse".to_string(),
-            },
-            client: GlueClient(aws_sdk_glue::Client::from_conf(config)),
-            file_io,
-            runtime: Runtime::current(),
-            kms_client: None,
-        };
-
+        let catalog = catalog_at(server.url(), file_io);
         let table = catalog
             .load_table(&TableIdent::from_strs(["db", "t"])?)
             .await?;
@@ -1109,6 +1141,60 @@ mod tests {
             .apply(tx)?
             .commit(&catalog)
             .await
+    }
+
+    #[tokio::test]
+    async fn test_expiry_is_refused_without_a_version_id() {
+        let file_io = FileIO::new_with_memory();
+        let creation = TableCreation::builder()
+            .name("t".to_string())
+            .location("memory://warehouse/db/t".to_string())
+            .schema(Schema::builder().build().unwrap())
+            .build();
+        let unreferenced = Snapshot::builder()
+            .with_snapshot_id(1)
+            .with_sequence_number(1)
+            .with_timestamp_ms(1)
+            .with_manifest_list("memory://warehouse/db/t/metadata/list.avro")
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::new(),
+            })
+            .build();
+        let metadata = TableMetadataBuilder::from_table_creation(creation).unwrap();
+        let metadata = metadata.add_snapshot(unreferenced).unwrap();
+        let metadata = metadata.build().unwrap().metadata;
+        let location = MetadataLocation::try_new_with_metadata(&metadata).unwrap();
+        metadata.write_to(&file_io, &location).await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let response = serde_json::json!({"Table": {
+            "Name": "t",
+            "DatabaseName": "db",
+            "Parameters": {
+                "table_type": "ICEBERG",
+                "metadata_location": location.to_string(),
+            },
+        }});
+        let _get_table = server
+            .mock("POST", "/")
+            .match_header("x-amz-target", "AWSGlue.GetTable")
+            .with_body(response.to_string())
+            .create_async()
+            .await;
+        let update_table = server
+            .mock("POST", "/")
+            .match_header("x-amz-target", "AWSGlue.UpdateTable")
+            .expect(0)
+            .create_async()
+            .await;
+        let catalog = catalog_at(server.url(), file_io);
+        let ident = TableIdent::from_strs(["db", "t"]).unwrap();
+        let table = catalog.load_table(&ident).await.unwrap();
+        let tx = Transaction::new(&table);
+        let tx = tx.expire_snapshots().apply(tx).unwrap();
+        let error = tx.commit(&catalog).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::FeatureUnsupported);
+        update_table.assert_async().await;
     }
 
     #[tokio::test]
@@ -1123,6 +1209,8 @@ mod tests {
                 (ErrorKind::Commit(CommitErrorKind::Conflict), true),
                 "{responses:?}"
             );
+            // With several attempts, the conflict can be with an applied one.
+            assert_eq!(error.is_commit_rejected(), responses.len() == 1);
         }
     }
 
@@ -1166,6 +1254,46 @@ mod tests {
                 ),
                 "{responses:?}"
             );
+        }
+    }
+
+    /// Some client errors say that the service gave up waiting, not that it changed nothing.
+    #[tokio::test]
+    async fn test_update_table_looks_for_its_metadata_after_an_uncertain_client_error() {
+        for response in [
+            (400, "OperationTimeoutException"),
+            (408, "RequestTimeoutException"),
+            (400, "FederationSourceException"),
+            (400, "FederationSourceRetryableException"),
+            (400, "GlueEncryptionException"),
+            (400, "SomethingNewException"),
+        ] {
+            let table = commit_with_update_responses(&[response; 3], true).await;
+            let table = table.unwrap_or_else(|e| panic!("{response:?}: {e}"));
+            let value = table.metadata().properties().get("key");
+            assert_eq!(value, Some(&"value".to_string()), "{response:?}");
+
+            let error = commit_with_update_responses(&[response; 3], false).await;
+            let error = error.unwrap_err();
+            let unknown = ErrorKind::Commit(CommitErrorKind::StateUnknown);
+            assert_eq!(error.kind(), unknown, "{response:?}");
+            assert!(!error.retryable() && !error.is_commit_rejected());
+            assert!(error.to_string().contains(response.1), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_update_table_keeps_the_error_of_a_certain_rejection() {
+        for (status, code, kind) in [
+            (400, "AccessDeniedException", ErrorKind::Unexpected),
+            (400, "InvalidInputException", ErrorKind::Unexpected),
+            (400, "EntityNotFoundException", ErrorKind::TableNotFound),
+            (400, "ThrottlingException", ErrorKind::Unexpected),
+        ] {
+            let error = commit_with_update_responses(&[(status, code); 3], false).await;
+            let error = error.unwrap_err();
+            assert_eq!(error.kind(), kind, "{code}");
+            assert!(error.to_string().contains(code), "{error}");
         }
     }
 

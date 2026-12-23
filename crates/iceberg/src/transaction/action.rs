@@ -226,6 +226,7 @@ impl<T: TransactionAction> ApplyTransactionAction for T {
 pub struct ActionCommit {
     updates: Vec<TableUpdate>,
     requirements: Vec<TableRequirement>,
+    requires_base_metadata: bool,
 }
 
 impl ActionCommit {
@@ -234,7 +235,23 @@ impl ActionCommit {
         Self {
             updates,
             requirements,
+            requires_base_metadata: false,
         }
+    }
+
+    /// Lets the commit succeed only if nothing in the table changed since `requirements` were
+    /// taken from it.
+    pub(crate) fn requiring_base_metadata(mut self) -> Self {
+        self.requires_base_metadata = true;
+        self
+    }
+
+    pub(crate) fn requires_base_metadata(&self) -> bool {
+        self.requires_base_metadata
+    }
+
+    pub(crate) fn updates(&self) -> &[TableUpdate] {
+        &self.updates
     }
 
     /// Consumes and returns the list of table updates.

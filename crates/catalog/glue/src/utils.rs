@@ -25,6 +25,7 @@ use aws_sdk_glue::config::interceptors::{
 };
 use aws_sdk_glue::config::{ConfigBag, Credentials, Intercept, RuntimeComponents};
 use aws_sdk_glue::error::BoxError;
+use aws_sdk_glue::operation::update_table::UpdateTableError;
 use aws_sdk_glue::types::{Database, DatabaseInput, StorageDescriptor, TableInput};
 use iceberg::spec::TableMetadata;
 use iceberg::table::Table;
@@ -63,7 +64,15 @@ const ICEBERG: &str = "ICEBERG";
 pub(crate) async fn create_sdk_config(
     properties: &HashMap<String, String>,
     endpoint_uri: Option<&String>,
+    existing: Option<SdkConfig>,
 ) -> SdkConfig {
+    if let Some(existing) = existing {
+        return match endpoint_uri {
+            Some(endpoint) => existing.into_builder().endpoint_url(endpoint).build(),
+            None => existing,
+        };
+    }
+
     let mut config = aws_config::defaults(BehaviorVersion::latest());
 
     if let Some(endpoint) = endpoint_uri {
@@ -97,20 +106,55 @@ pub(crate) async fn create_sdk_config(
     config.load().await
 }
 
+/// Error codes that prove that Glue did not apply an update. A 4xx status does
+/// not: it answers a timeout with 400.
+const REJECTIONS: &[&str] = &[
+    "AccessDenied",
+    "AccessDeniedException",
+    "AlreadyExistsException",
+    "ConcurrentModificationException",
+    "EntityNotFoundException",
+    "ExpiredToken",
+    "ExpiredTokenException",
+    "IncompleteSignature",
+    "InvalidClientTokenId",
+    "InvalidInputException",
+    "InvalidSignatureException",
+    "MissingAuthenticationToken",
+    "MissingAuthenticationTokenException",
+    "NotAuthorized",
+    "OptInRequired",
+    "RequestExpired",
+    "RequestLimitExceeded",
+    "ResourceNumberLimitExceededException",
+    "SignatureDoesNotMatch",
+    "Throttling",
+    "ThrottlingException",
+    "TooManyRequestsException",
+    "UnrecognizedClientException",
+    "ValidationError",
+    "ValidationException",
+];
+
 /// Tracks whether the service rejected every attempt the SDK made for one
 /// request.
 ///
-/// A client error (4xx) proves an attempt was not applied. An attempt that
-/// ended any other way, such as a timeout, a lost connection or a server
-/// error, may have been applied.
+/// An attempt that ended without one of the [`REJECTIONS`], such as with a
+/// timeout, a lost connection or a server error, may have been applied.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AttemptTracker {
+    attempts: Arc<AtomicUsize>,
     unrejected: Arc<AtomicUsize>,
 }
 
 impl AttemptTracker {
     pub(crate) fn all_rejected(&self) -> bool {
         self.unrejected.load(Ordering::SeqCst) == 0
+    }
+
+    /// Whether the request was sent once and rejected, so that no conflict can be with itself.
+    pub(crate) fn is_single_rejection(&self) -> bool {
+        self.all_rejected() && self.attempts.load(Ordering::SeqCst) == 1
     }
 }
 
@@ -125,6 +169,7 @@ impl Intercept for AttemptTracker {
         _runtime_components: &RuntimeComponents,
         _cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
         self.unrejected.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -136,10 +181,11 @@ impl Intercept for AttemptTracker {
         _runtime_components: &RuntimeComponents,
         _cfg: &mut ConfigBag,
     ) -> std::result::Result<(), BoxError> {
-        if context
-            .response()
-            .is_some_and(|response| response.status().is_client_error())
-        {
+        let code = context
+            .output_or_error()
+            .and_then(|result| result.err()?.as_operation_error())
+            .and_then(|error| error.downcast_ref::<UpdateTableError>()?.meta().code());
+        if code.is_some_and(|code| REJECTIONS.contains(&code)) {
             self.unrejected.fetch_sub(1, Ordering::SeqCst);
         }
         Ok(())
@@ -318,12 +364,12 @@ pub(crate) fn get_metadata_location(
         Some(properties) => match properties.get(METADATA_LOCATION) {
             Some(location) => Ok(location.to_string()),
             None => Err(Error::new(
-                ErrorKind::DataInvalid,
+                ErrorKind::NotIcebergTable,
                 format!("No '{METADATA_LOCATION}' set on table"),
             )),
         },
         None => Err(Error::new(
-            ErrorKind::DataInvalid,
+            ErrorKind::NotIcebergTable,
             "No 'parameters' set on table. Location of metadata is undefined",
         )),
     }
@@ -406,8 +452,9 @@ mod tests {
         let result_no_params = get_metadata_location(&None);
 
         assert_eq!(result_valid, "my_location");
-        assert!(result_missing_key.is_err());
-        assert!(result_no_params.is_err());
+        for result in [result_missing_key, result_no_params] {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::NotIcebergTable);
+        }
 
         Ok(())
     }
@@ -597,7 +644,8 @@ mod tests {
         let properties = HashMap::new();
         let endpoint_url = "http://custom_url:5001";
 
-        let sdk_config = create_sdk_config(&properties, Some(&endpoint_url.to_string())).await;
+        let sdk_config =
+            create_sdk_config(&properties, Some(&endpoint_url.to_string()), None).await;
 
         let result = sdk_config.endpoint_url().unwrap();
 
@@ -617,7 +665,7 @@ mod tests {
             (AWS_SESSION_TOKEN.to_string(), "my-token".to_string()),
         ]);
 
-        let sdk_config = create_sdk_config(&properties, None).await;
+        let sdk_config = create_sdk_config(&properties, None, None).await;
 
         let region = sdk_config.region().unwrap().as_ref();
         let credentials = sdk_config
@@ -631,5 +679,22 @@ mod tests {
         assert_eq!("my-access-id", credentials.access_key_id());
         assert_eq!("my-secret-key", credentials.secret_access_key());
         assert_eq!("my-token", credentials.session_token().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_existing_config_is_used_except_for_the_endpoint() {
+        let existing = SdkConfig::builder()
+            .region(Region::new("eu-north-1"))
+            .endpoint_url("http://existing")
+            .build();
+        let properties = HashMap::from([(AWS_REGION_NAME.to_string(), "us-east-1".to_string())]);
+        for (uri, endpoint) in [
+            (None, "http://existing"),
+            (Some("http://uri".to_string()), "http://uri"),
+        ] {
+            let config = create_sdk_config(&properties, uri.as_ref(), Some(existing.clone())).await;
+            assert_eq!(config.region().unwrap().as_ref(), "eu-north-1");
+            assert_eq!(config.endpoint_url(), Some(endpoint));
+        }
     }
 }

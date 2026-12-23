@@ -4345,6 +4345,8 @@ dependencies = [
  "num-integer",
  "num-traits",
  "parquet-geospatial",
+ "parquet-variant",
+ "parquet-variant-compute",
  "ring",
  "seq-macro",
  "simdutf8",

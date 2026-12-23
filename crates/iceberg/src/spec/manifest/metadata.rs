@@ -22,7 +22,7 @@ use typed_builder::TypedBuilder;
 
 use super::{FormatVersion, ManifestContentType, PartitionSpec, Schema};
 use crate::error::{Result, invalid_data};
-use crate::spec::{PartitionField, SchemaId, SchemaRef};
+use crate::spec::{PartitionField, SchemaId, SchemaRef, UnboundPartitionSpec};
 
 /// Meta data of a manifest that is stored in the key-value metadata of the Avro file
 #[derive(Debug, PartialEq, Clone, Eq, TypedBuilder)]
@@ -80,10 +80,11 @@ impl ManifestMetadata {
                 })
                 .transpose()?
                 .unwrap_or(0);
-            PartitionSpec::builder(schema.clone())
-                .with_spec_id(spec_id)
-                .add_unbound_fields(fields.into_iter().map(|f| f.into_unbound()))?
-                .build()?
+            UnboundPartitionSpec {
+                spec_id: Some(spec_id),
+                fields: fields.into_iter().map(|f| f.into_unbound()).collect(),
+            }
+            .bind(schema.clone())?
         };
         let format_version = if let Some(bs) = meta.get("format-version") {
             serde_json::from_slice::<FormatVersion>(bs).map_err(|err| {

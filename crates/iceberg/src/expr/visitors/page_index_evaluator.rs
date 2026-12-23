@@ -712,6 +712,9 @@ impl BoundPredicateVisitor for PageIndexEvaluator<'_> {
         reference: &BoundReference,
         _predicate: &BoundPredicate,
     ) -> Result<RowSelection> {
+        if !reference.field().field_type.is_primitive() {
+            return self.select_all_rows();
+        }
         let field_id = reference.field().id;
 
         self.calc_row_selection(

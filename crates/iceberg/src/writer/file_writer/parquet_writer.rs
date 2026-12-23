@@ -20,7 +20,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_schema::SchemaRef as ArrowSchemaRef;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use itertools::Itertools;
@@ -35,6 +34,7 @@ use parquet::file::statistics::Statistics;
 use parquet::geospatial::bounding_box::BoundingBox;
 use parquet_geospatial::interval::{Interval, IntervalTrait, WraparoundInterval};
 
+use super::stored_columns::StoredColumns;
 use super::{FileWriter, FileWriterBuilder};
 use crate::arrow::{
     ArrowFileReader, DEFAULT_MAP_FIELD_NAME, FieldMatchMode, NanValueCountVisitor,
@@ -215,6 +215,7 @@ impl FileWriterBuilder for ParquetWriterBuilder {
         Ok(ParquetWriter {
             schema: self.schema.clone(),
             inner_writer: None,
+            stored_columns: StoredColumns::new(Arc::new(self.schema.as_ref().try_into()?))?,
             writer_properties,
             current_row_num: 0,
             output_file,
@@ -339,11 +340,9 @@ impl SchemaVisitor for IndexByParquetPathName {
         Ok(())
     }
 
+    /// The columns of a variant have no field IDs, so no metrics are collected for them.
     fn variant(&mut self, _v: &VariantType) -> Result<Self::T> {
-        Err(Error::new(
-            ErrorKind::FeatureUnsupported,
-            "Writing variant columns to Parquet is not supported yet",
-        ))
+        Ok(())
     }
 }
 
@@ -352,6 +351,7 @@ pub struct ParquetWriter {
     schema: SchemaRef,
     output_file: OutputFile,
     inner_writer: Option<AsyncArrowWriter<AsyncFileWriter>>,
+    stored_columns: StoredColumns,
     writer_properties: WriterProperties,
     current_row_num: usize,
     nan_value_count_visitor: NanValueCountVisitor,
@@ -804,16 +804,17 @@ impl FileWriter for ParquetWriter {
         self.nan_value_count_visitor
             .compute(self.schema.clone(), batch_c)?;
 
+        let stored = self.stored_columns.project(batch)?;
+
         // Lazy initialize the writer
         let writer = if let Some(writer) = &mut self.inner_writer {
             writer
         } else {
-            let arrow_schema: ArrowSchemaRef = Arc::new(self.schema.as_ref().try_into()?);
             let inner_writer = self.output_file.writer().await?;
             let async_writer = AsyncFileWriter::new(inner_writer);
             let writer = AsyncArrowWriter::try_new(
                 async_writer,
-                arrow_schema.clone(),
+                self.stored_columns.schema().clone(),
                 Some(self.writer_properties.clone()),
             )
             .map_err(|err| {
@@ -824,7 +825,7 @@ impl FileWriter for ParquetWriter {
             self.inner_writer.as_mut().unwrap()
         };
 
-        writer.write(batch).await.map_err(|err| {
+        writer.write(&stored).await.map_err(|err| {
             Error::new(
                 ErrorKind::Unexpected,
                 "Failed to write using parquet writer.",
@@ -1120,21 +1121,6 @@ mod tests {
         let mut visitor = IndexByParquetPathName::new();
         visit_schema(&nested_schema_for_test(), &mut visitor).unwrap();
         assert_eq!(visitor.name_to_id, expect);
-    }
-
-    #[test]
-    fn test_index_by_parquet_path_variant_is_unsupported() {
-        // Writing variant columns to Parquet is not supported yet; indexing a schema that
-        // contains one must error rather than silently miss-map columns.
-        let schema = Schema::builder()
-            .with_fields(vec![
-                NestedField::optional(1, "v", Type::Variant(VariantType)).into(),
-            ])
-            .build()
-            .unwrap();
-        let mut visitor = IndexByParquetPathName::new();
-        let err = visit_schema(&schema, &mut visitor).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::FeatureUnsupported, "{err}");
     }
 
     #[tokio::test]

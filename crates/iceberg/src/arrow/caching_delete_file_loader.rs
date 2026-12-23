@@ -23,9 +23,8 @@ use arrow_array::{Array, ArrayRef, Int64Array, StringArray, StructArray};
 use bytes::Bytes;
 use fnv::FnvHashSet;
 use futures::{StreamExt, TryStreamExt};
-use tokio::sync::oneshot::{Receiver, channel};
 
-use super::delete_filter::{DeleteFilter, PosDelLoadAction, PosDelLoadGuard};
+use super::delete_filter::{DeleteFilter, EqDelLoadGuard, PosDelLoadAction, PosDelLoadGuard};
 use crate::arrow::arrow_primitive_to_literal;
 use crate::arrow::delete_file_loader::{
     BasicDeleteFileLoader, equality_delete_schema, evolve_equality_delete_stream,
@@ -36,13 +35,15 @@ use crate::delete_vector::DeleteVector;
 use crate::encryption::{EncryptedInputFile, StandardKeyMetadata};
 use crate::error::invalid_data;
 use crate::io::FileIO;
-use crate::runtime::Runtime;
+use crate::runtime::{JoinHandle, Runtime};
 use crate::scan::{ArrowRecordBatchStream, FileScanTaskDeleteFile};
 use crate::spec::{
     DataContentType, DataFileFormat, Datum, ListType, MapType, NestedField, NestedFieldRef,
     PartnerAccessor, PrimitiveType, Schema, SchemaRef, SchemaWithPartnerVisitor, StructType, Type,
     VariantType, visit_schema_with_partner,
 };
+use crate::table::Table;
+use crate::util::available_parallelism;
 use crate::{Error, ErrorKind, Result};
 
 /// A single composite equality-delete key: one entry per column, in the
@@ -168,7 +169,7 @@ enum DeleteFileContext {
         equality_ids: HashSet<i32>,
         /// The table schema pruned to the equality fields; the batches are read as this schema.
         delete_schema: Arc<Schema>,
-        sender: tokio::sync::oneshot::Sender<Arc<EqDeleteSet>>,
+        guard: EqDelLoadGuard,
     },
     // A V3 deletion vector: the raw deletion-vector-v1 blob bytes, the data file whose rows it
     // deletes, and the manifest's expected cardinality. The blob is decoded and validated in the
@@ -208,7 +209,7 @@ impl CachingDeleteFileLoader {
         CachingDeleteFileLoader {
             basic_delete_file_loader: BasicDeleteFileLoader::new(file_io, scan_metrics),
             concurrency_limit_data_files,
-            delete_filter: DeleteFilter::new(runtime.clone()),
+            delete_filter: DeleteFilter::new(),
             runtime,
         }
     }
@@ -245,8 +246,8 @@ impl CachingDeleteFileLoader {
     ///    The result of this is a map of data file paths to delete vectors for the positional
     ///    delete tasks, or a single (data file path, delete vector) pair for a deletion vector
     ///    task. For equality delete file tasks, this results in an equality-delete set.
-    ///  * The equality-delete sets resulting from equality deletes are sent to their associated
-    ///    oneshot channel to store them in the right place in the delete file managers state.
+    ///  * The equality-delete sets resulting from equality deletes are stored in the delete
+    ///    filter, which wakes the tasks waiting for them.
     ///  * The results of all of these futures are awaited on in parallel with the specified
     ///    level of concurrency and collected into a vec. We then combine all the delete
     ///    vector maps that resulted from any positional delete or delete vector files into a
@@ -290,9 +291,7 @@ impl CachingDeleteFileLoader {
         &self,
         delete_file_entries: &[FileScanTaskDeleteFile],
         schema: SchemaRef,
-    ) -> Receiver<Result<DeleteFilter>> {
-        let (tx, rx) = channel();
-
+    ) -> JoinHandle<Result<DeleteFilter>> {
         let stream_items = delete_file_entries
             .iter()
             .map(|t| {
@@ -310,56 +309,63 @@ impl CachingDeleteFileLoader {
         let concurrency_limit_data_files = self.concurrency_limit_data_files;
         let basic_delete_file_loader = self.basic_delete_file_loader.clone();
         self.runtime.io().spawn(async move {
-            let result = async move {
-                let mut del_filter = del_filter;
-                let basic_delete_file_loader = basic_delete_file_loader.clone();
+            let mut del_filter = del_filter;
+            let basic_delete_file_loader = basic_delete_file_loader.clone();
 
-                let mut results_stream = task_stream
-                    .map(move |(task, file_io, del_filter, schema)| {
-                        let basic_delete_file_loader = basic_delete_file_loader.clone();
-                        async move {
-                            Self::load_file_for_task(
-                                &task,
-                                basic_delete_file_loader.clone(),
-                                del_filter,
-                                schema,
-                            )
-                            .await
-                        }
-                    })
-                    .map(move |ctx| {
-                        Ok(async { Self::parse_file_content_for_task(ctx.await?).await })
-                    })
-                    .try_buffer_unordered(concurrency_limit_data_files);
+            let mut results_stream = task_stream
+                .map(move |(task, file_io, del_filter, schema)| {
+                    let basic_delete_file_loader = basic_delete_file_loader.clone();
+                    async move {
+                        Self::load_file_for_task(
+                            &task,
+                            basic_delete_file_loader.clone(),
+                            del_filter,
+                            schema,
+                        )
+                        .await
+                    }
+                })
+                .map(move |ctx| Ok(async { Self::parse_file_content_for_task(ctx.await?).await }))
+                .try_buffer_unordered(concurrency_limit_data_files);
 
-                while let Some(item) = results_stream.next().await {
-                    match item? {
-                        ParsedDeleteFileContext::DelVecs { guard, results } => {
-                            for (data_file_path, delete_vector) in results.into_iter() {
-                                del_filter.upsert_delete_vector(data_file_path, delete_vector);
-                            }
-                            // Mark the positional delete file as fully loaded so waiters can proceed
-                            guard.finish();
-                        }
-                        ParsedDeleteFileContext::DelVec {
-                            data_file_path,
-                            delete_vector,
-                        } => {
+            while let Some(item) = results_stream.next().await {
+                match item? {
+                    ParsedDeleteFileContext::DelVecs { guard, results } => {
+                        for (data_file_path, delete_vector) in results.into_iter() {
                             del_filter.upsert_delete_vector(data_file_path, delete_vector);
                         }
-                        ParsedDeleteFileContext::EqDel
-                        | ParsedDeleteFileContext::ExistingPosDel => {}
+                        // Mark the positional delete file as fully loaded so waiters can proceed
+                        guard.finish();
                     }
+                    ParsedDeleteFileContext::DelVec {
+                        data_file_path,
+                        delete_vector,
+                    } => {
+                        del_filter.upsert_delete_vector(data_file_path, delete_vector);
+                    }
+                    ParsedDeleteFileContext::EqDel | ParsedDeleteFileContext::ExistingPosDel => {}
                 }
-
-                Ok(del_filter)
             }
-            .await;
 
-            let _ = tx.send(result);
-        });
+            Ok(del_filter)
+        })
+    }
 
-        rx
+    /// Loads position delete files and deletion vectors of `table`.
+    pub(crate) async fn load_position_deletes(
+        table: &Table,
+        mut delete_files: Vec<FileScanTaskDeleteFile>,
+    ) -> Result<DeleteFilter> {
+        let mut seen = HashSet::new();
+        delete_files
+            .retain(|file| seen.insert((file.file_path().to_string(), file.content_offset())));
+        Self::new(
+            table.file_io().clone(),
+            available_parallelism().get(),
+            table.runtime().clone(),
+        )
+        .load_deletes(&delete_files, table.current_schema_ref())
+        .await?
     }
 
     async fn load_file_for_task(
@@ -427,33 +433,37 @@ impl CachingDeleteFileLoader {
                 // `Loading` for later reads of it.
                 validate_equality_ids(&schema, &equality_ids_vec)?;
 
-                let Some(notify) = del_filter.try_start_eq_del_load(task.file_path()) else {
+                let Some(guard) = del_filter.try_start_eq_del_load(task.file_path()) else {
                     return Ok(DeleteFileContext::ExistingEqDel);
                 };
 
-                let (sender, receiver) = channel();
-                del_filter.insert_equality_delete(task.file_path(), notify, receiver);
-
-                // Per the Iceberg spec, evolve schema for equality deletes but only for the
-                // columns holding the equality_ids, not all table columns.
-                let delete_schema = equality_delete_schema(&schema, &equality_ids_vec)?;
-                let evolved_stream = evolve_equality_delete_stream(
-                    basic_delete_file_loader
+                let opened = async {
+                    // Per the Iceberg spec, evolve schema for equality deletes but only for the
+                    // columns holding the equality_ids, not all table columns.
+                    let delete_schema = equality_delete_schema(&schema, &equality_ids_vec)?;
+                    let batch_stream = basic_delete_file_loader
                         .parquet_to_batch_stream(
                             task.file_path(),
                             task.file_size_in_bytes(),
                             task.key_metadata(),
                         )
-                        .await?,
-                    delete_schema.clone(),
-                )?;
-
-                Ok(DeleteFileContext::FreshEqDel {
-                    batch_stream: evolved_stream,
-                    sender,
-                    delete_schema,
-                    equality_ids: HashSet::from_iter(equality_ids_vec),
-                })
+                        .await?;
+                    let batch_stream =
+                        evolve_equality_delete_stream(batch_stream, delete_schema.clone())?;
+                    Ok((batch_stream, delete_schema))
+                };
+                match opened.await {
+                    Ok((batch_stream, delete_schema)) => Ok(DeleteFileContext::FreshEqDel {
+                        batch_stream,
+                        guard,
+                        delete_schema,
+                        equality_ids: HashSet::from_iter(equality_ids_vec),
+                    }),
+                    Err(err) => {
+                        guard.fail(&err);
+                        Err(err)
+                    }
+                }
             }
 
             DataContentType::Data => Err(Error::new(
@@ -594,7 +604,7 @@ impl CachingDeleteFileLoader {
                 })
             }
             DeleteFileContext::FreshEqDel {
-                sender,
+                guard,
                 batch_stream,
                 equality_ids,
                 delete_schema,
@@ -604,17 +614,17 @@ impl CachingDeleteFileLoader {
                     equality_ids,
                     &delete_schema,
                 )
-                .await?;
-
-                sender
-                    .send(Arc::new(eq_delete_set))
-                    .map_err(|_| {
-                        Error::new(
-                            ErrorKind::Unexpected,
-                            "Could not send eq delete set to state",
-                        )
-                    })
-                    .map(|_| ParsedDeleteFileContext::EqDel)
+                .await;
+                match eq_delete_set {
+                    Ok(set) => {
+                        guard.finish(Arc::new(set));
+                        Ok(ParsedDeleteFileContext::EqDel)
+                    }
+                    Err(err) => {
+                        guard.fail(&err);
+                        Err(err)
+                    }
+                }
             }
         }
     }
@@ -1677,6 +1687,48 @@ mod tests {
         );
         assert_eq!(error.kind(), ErrorKind::Unexpected);
         assert!(error.retryable());
+    }
+
+    #[tokio::test]
+    async fn test_failed_equality_delete_load_fails_the_tasks_that_wait_for_it() {
+        let tmp_dir = TempDir::new().unwrap();
+        let path = format!("{}/eq.parquet", tmp_dir.path().display());
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .unwrap();
+        let delete = FileScanTaskDeleteFile::builder()
+            .with_file_path(path)
+            .with_file_size_in_bytes(1)
+            .with_file_type(DataContentType::EqualityDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_partition_spec_id(0)
+            .with_equality_ids(Some(vec![1]))
+            .build()
+            .unwrap();
+        let task = crate::scan::FileScanTask::builder()
+            .with_file_size_in_bytes(0)
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path("data.parquet".to_string())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(Arc::new(schema))
+            .with_project_field_ids(vec![1])
+            .with_deletes(vec![delete])
+            .with_case_sensitive(false)
+            .build()
+            .unwrap();
+        let loader = CachingDeleteFileLoader::new(FileIO::new_with_fs(), 10, Runtime::current());
+        for _ in 0..2 {
+            let load = loader.load_deletes(task.deletes(), task.schema_ref());
+            assert!(load.await.unwrap().is_err());
+            let waiting = loader.delete_filter.build_equality_delete_sets(&task);
+            let waited = tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await;
+            let error = waited.expect("the task waits forever").unwrap_err();
+            assert!(error.to_string().contains("eq.parquet"), "{error}");
+        }
     }
 
     #[tokio::test]

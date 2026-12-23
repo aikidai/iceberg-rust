@@ -24,6 +24,9 @@ use typed_builder::TypedBuilder;
 
 use crate::error::invalid_data;
 use crate::expr::BoundPredicate;
+use crate::metadata_columns::{
+    RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER, RESERVED_FIELD_ID_ROW_ID,
+};
 use crate::spec::{
     DataContentType, DataFile, DataFileFormat, Datum, ManifestEntryRef, NameMapping, PartitionSpec,
     PartitionSpecRef, PrimitiveType, Schema, SchemaRef, SortOrderRef, Struct, StructType,
@@ -235,6 +238,14 @@ impl FileScanTask {
         self.predicate = None;
     }
 
+    /// Projects the row lineage columns after the already projected ones.
+    pub(crate) fn project_row_lineage(&mut self) {
+        self.project_field_ids.extend([
+            RESERVED_FIELD_ID_ROW_ID,
+            RESERVED_FIELD_ID_LAST_UPDATED_SEQUENCE_NUMBER,
+        ]);
+    }
+
     /// Returns the delete files that may need to be applied to the data file.
     pub fn deletes(&self) -> &[FileScanTaskDeleteFile] {
         &self.deletes
@@ -400,6 +411,7 @@ impl TryFrom<&DeleteFileContext> for FileScanTaskDeleteFile {
                 "content_size_in_bytes",
             )?)
             .with_record_count(Some(ctx.manifest_entry.record_count()))
+            .with_data_sequence_number(ctx.manifest_entry.sequence_number())
             .with_key_metadata(
                 ctx.manifest_entry
                     .data_file
@@ -480,6 +492,12 @@ pub struct FileScanTaskDeleteFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[builder(default)]
     record_count: Option<u64>,
+
+    /// The delete file's data sequence number, from the manifest entry.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[builder(default)]
+    data_sequence_number: Option<i64>,
 
     /// Key metadata for an encrypted delete file. When present, the reader uses this to
     /// decrypt the file: for a Parquet equality or position delete file, this builds
@@ -706,6 +724,8 @@ mod _serde {
         #[serde(default)]
         record_count: Option<u64>,
         #[serde(default)]
+        data_sequence_number: Option<i64>,
+        #[serde(default)]
         key_metadata: Option<Box<[u8]>>,
     }
 
@@ -724,6 +744,7 @@ mod _serde {
                 .with_content_offset(value.content_offset)
                 .with_content_size_in_bytes(value.content_size_in_bytes)
                 .with_record_count(value.record_count)
+                .with_data_sequence_number(value.data_sequence_number)
                 .with_key_metadata(value.key_metadata)
                 .build()
         }
@@ -826,6 +847,11 @@ impl FileScanTaskDeleteFile {
     /// Returns the number of records in the delete file.
     pub fn record_count(&self) -> Option<u64> {
         self.record_count
+    }
+
+    /// Returns the delete file's data sequence number, or `None` if the task does not carry it.
+    pub fn data_sequence_number(&self) -> Option<i64> {
+        self.data_sequence_number
     }
 
     /// Returns the key metadata for the encrypted delete file.
@@ -1036,12 +1062,15 @@ impl FileScanTaskColumnStats {
 mod tests {
     use std::collections::HashMap;
 
+    use futures::TryStreamExt;
+
     use super::*;
     use crate::ErrorKind;
     use crate::spec::{
-        DataFileBuilder, Literal, ManifestEntry, ManifestStatus, NestedField, PrimitiveLiteral,
-        PrimitiveType, Transform, Type,
+        DataFileBuilder, FormatVersion, Literal, ManifestEntry, ManifestStatus, NestedField,
+        PrimitiveLiteral, PrimitiveType, Transform, Type,
     };
+    use crate::test_utils::lakehouse::LocalTable;
 
     fn build_file_scan_task(
         schema: SchemaRef,
@@ -1508,5 +1537,25 @@ mod tests {
     fn test_delete_file_builder_accepts_non_dv_delete_without_dv_fields() {
         build_delete_file_task(DataContentType::PositionDeletes, DataFileFormat::Parquet).unwrap();
         build_delete_file_task(DataContentType::EqualityDeletes, DataFileFormat::Parquet).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_delete_files_carry_their_sequence_number() {
+        let mut t = LocalTable::new(FormatVersion::V2).await;
+        t.append(&[(1, "a"), (2, "b")]).await;
+        t.append(&[(3, "c")]).await;
+        let deletes = t.equality_deletes(None, &[1, 3]).await;
+        assert_eq!(deletes.partition_spec_id(), 0);
+        t.commit_deletes(vec![deletes]).await;
+        let tasks = t.table.scan().build().unwrap().plan_files().await.unwrap();
+        let tasks: Vec<FileScanTask> = tasks.try_collect().await.unwrap();
+        assert_eq!(tasks.len(), 2);
+        for task in tasks {
+            let delete = &task.deletes()[0];
+            assert_eq!(delete.data_sequence_number(), Some(3));
+            let json = serde_json::to_string(delete).unwrap();
+            let copy: FileScanTaskDeleteFile = serde_json::from_str(&json).unwrap();
+            assert_eq!(copy, *delete);
+        }
     }
 }

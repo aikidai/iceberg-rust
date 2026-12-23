@@ -32,7 +32,7 @@ use crate::expr::visitors::bound_predicate_visitor::visit as visit_bound;
 use crate::expr::visitors::predicate_visitor::visit;
 use crate::expr::visitors::rewrite_not::RewriteNotVisitor;
 use crate::expr::{Bind, BoundReference, PredicateOperator, Reference};
-use crate::spec::{Datum, PrimitiveLiteral, SchemaRef};
+use crate::spec::{Datum, PrimitiveLiteral, Schema, SchemaRef, Type};
 use crate::{Error, ErrorKind};
 
 /// Logical expression, such as `AND`, `OR`, `NOT`.
@@ -337,6 +337,79 @@ pub enum Predicate {
     Set(SetExpression<Reference>),
 }
 
+fn is_out_of_range(literal: &PrimitiveLiteral) -> bool {
+    matches!(
+        literal,
+        PrimitiveLiteral::AboveMax | PrimitiveLiteral::BelowMin
+    )
+}
+
+/// Whether a column can be null, because it or a struct that it is in is optional.
+fn can_be_null(term: &BoundReference, schema: &Schema) -> bool {
+    let mut fields = schema.as_struct().fields();
+    let mut accessor = Some(term.accessor());
+    while let Some(step) = accessor {
+        let field = &fields[step.position()];
+        if !field.required {
+            return true;
+        }
+        if let Type::Struct(nested) = field.field_type.as_ref() {
+            fields = nested.fields();
+        }
+        accessor = step.inner();
+    }
+    false
+}
+
+fn bound_not_null(term: BoundReference, schema: &Schema) -> BoundPredicate {
+    if can_be_null(&term, schema) {
+        BoundPredicate::Unary(UnaryExpression::new(PredicateOperator::NotNull, term))
+    } else {
+        BoundPredicate::AlwaysTrue
+    }
+}
+
+/// Binds the comparison of a column with a literal beyond the finite values of its type.
+fn bind_out_of_range(
+    op: PredicateOperator,
+    term: BoundReference,
+    is_above: bool,
+    schema: &Schema,
+) -> Result<BoundPredicate> {
+    use PredicateOperator::*;
+
+    let is_less = match op {
+        LessThan | LessThanOrEq => true,
+        GreaterThan | GreaterThanOrEq => false,
+        Eq => return Ok(BoundPredicate::AlwaysFalse),
+        NotEq => return Ok(bound_not_null(term, schema)),
+        op => {
+            return Err(invalid_data!(
+                "Cannot evaluate {op} with a literal out of the range of {}",
+                term.field().name
+            ));
+        }
+    };
+    // Only infinite and NaN values can be on the other side of the literal.
+    if term.field().field_type.is_floating_type() {
+        let (op, bound) = match (is_less, is_above) {
+            (true, true) => (LessThan, f32::INFINITY),
+            (false, true) => (GreaterThanOrEq, f32::INFINITY),
+            (true, false) => (LessThanOrEq, f32::NEG_INFINITY),
+            (false, false) => (GreaterThan, f32::NEG_INFINITY),
+        };
+        let bound = Datum::float(bound);
+        return Ok(BoundPredicate::Binary(BinaryExpression::new(
+            op, term, bound,
+        )));
+    }
+    if is_less == is_above {
+        Ok(bound_not_null(term, schema))
+    } else {
+        Ok(BoundPredicate::AlwaysFalse)
+    }
+}
+
 impl Bind for Predicate {
     type Bound = BoundPredicate;
 
@@ -383,16 +456,16 @@ impl Bind for Predicate {
                 })
             }
             Predicate::Unary(expr) => {
-                let bound_expr = expr.bind(schema, case_sensitive)?;
+                let bound_expr = expr.bind(schema.clone(), case_sensitive)?;
 
                 match &bound_expr.op {
                     &PredicateOperator::IsNull => {
-                        if bound_expr.term.field().required {
+                        if !can_be_null(&bound_expr.term, &schema) {
                             return Ok(BoundPredicate::AlwaysFalse);
                         }
                     }
                     &PredicateOperator::NotNull => {
-                        if bound_expr.term.field().required {
+                        if !can_be_null(&bound_expr.term, &schema) {
                             return Ok(BoundPredicate::AlwaysTrue);
                         }
                     }
@@ -415,54 +488,37 @@ impl Bind for Predicate {
                 Ok(BoundPredicate::Unary(bound_expr))
             }
             Predicate::Binary(expr) => {
-                let bound_expr = expr.bind(schema, case_sensitive)?;
+                let bound_expr = expr.bind(schema.clone(), case_sensitive)?;
                 let bound_literal = bound_expr.literal.to(&bound_expr.term.field().field_type)?;
 
-                match bound_literal.literal() {
-                    PrimitiveLiteral::AboveMax => match &bound_expr.op {
-                        &PredicateOperator::LessThan
-                        | &PredicateOperator::LessThanOrEq
-                        | &PredicateOperator::NotEq => {
-                            return Ok(BoundPredicate::AlwaysTrue);
-                        }
-                        &PredicateOperator::GreaterThan
-                        | &PredicateOperator::GreaterThanOrEq
-                        | &PredicateOperator::Eq => {
-                            return Ok(BoundPredicate::AlwaysFalse);
-                        }
-                        _ => {}
-                    },
-                    PrimitiveLiteral::BelowMin => match &bound_expr.op {
-                        &PredicateOperator::GreaterThan
-                        | &PredicateOperator::GreaterThanOrEq
-                        | &PredicateOperator::NotEq => {
-                            return Ok(BoundPredicate::AlwaysTrue);
-                        }
-                        &PredicateOperator::LessThan
-                        | &PredicateOperator::LessThanOrEq
-                        | &PredicateOperator::Eq => {
-                            return Ok(BoundPredicate::AlwaysFalse);
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
-
-                Ok(BoundPredicate::Binary(BinaryExpression::new(
-                    bound_expr.op,
-                    bound_expr.term,
-                    bound_literal,
-                )))
+                let is_above = match bound_literal.literal() {
+                    PrimitiveLiteral::AboveMax => true,
+                    PrimitiveLiteral::BelowMin => false,
+                    _ => {
+                        return Ok(BoundPredicate::Binary(BinaryExpression::new(
+                            bound_expr.op,
+                            bound_expr.term,
+                            bound_literal,
+                        )));
+                    }
+                };
+                bind_out_of_range(bound_expr.op, bound_expr.term, is_above, &schema)
             }
             Predicate::Set(expr) => {
-                let bound_expr = expr.bind(schema, case_sensitive)?;
-                let bound_literals = bound_expr
+                let bound_expr = expr.bind(schema.clone(), case_sensitive)?;
+                let mut bound_literals = bound_expr
                     .literals
                     .into_iter()
                     .map(|l| l.to(&bound_expr.term.field().field_type))
                     .collect::<Result<FnvHashSet<Datum>>>()?;
+                let count = bound_literals.len();
+                // No value of the column equals a literal that is out of its range.
+                bound_literals.retain(|datum| !is_out_of_range(datum.literal()));
 
                 match &bound_expr.op {
+                    &PredicateOperator::NotIn if bound_literals.is_empty() && count > 0 => {
+                        return Ok(bound_not_null(bound_expr.term, &schema));
+                    }
                     &PredicateOperator::In => {
                         if bound_literals.is_empty() {
                             return Ok(BoundPredicate::AlwaysFalse);

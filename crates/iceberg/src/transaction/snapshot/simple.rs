@@ -91,7 +91,7 @@ impl SimpleSnapshotProducer {
     pub(crate) async fn apply(&mut self, table: &Table) -> Result<ActionCommit> {
         let snapshot_id = self.snapshot_id(table);
 
-        let mut manifests = current_manifests(table).await?;
+        let mut manifests = Vec::new();
         if !self.intent.data_files.is_empty() {
             let mut ctx = AttemptContext {
                 table,
@@ -100,11 +100,11 @@ impl SimpleSnapshotProducer {
                 manifest_counter: &mut self.manifest_counter,
                 owned_artifacts: &mut self.owned_artifacts,
             };
-            manifests.extend(
+            manifests =
                 Self::added_manifests(&self.intent.data_files, &mut self.added_manifests, &mut ctx)
-                    .await?,
-            );
+                    .await?;
         }
+        manifests.extend(current_manifests(table).await?);
 
         let manifest_list_path = self.next_manifest_list_path(table, snapshot_id)?;
 
@@ -165,6 +165,7 @@ impl SimpleSnapshotProducer {
                     ctx.snapshot_id,
                     ManifestContentType::Data,
                     group.partition_spec.spec_id(),
+                    None,
                     group.data_files.iter().copied(),
                 )
                 .await?,

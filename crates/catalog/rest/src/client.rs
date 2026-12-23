@@ -18,9 +18,9 @@
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 
-use iceberg::{Error, ErrorKind, Result};
+use iceberg::{CommitErrorKind, Error, ErrorKind, Result};
 use reqwest::header::HeaderMap;
-use reqwest::{Client, IntoUrl, Method, RequestBuilder};
+use reqwest::{Client, IntoUrl, Method, Request, RequestBuilder};
 use serde::de::DeserializeOwned;
 
 use crate::auth::AuthSession;
@@ -152,8 +152,35 @@ impl HttpClient {
     pub(crate) async fn query_catalog(
         &self,
         auth_session: &dyn AuthSession,
-        mut request: HttpRequest,
+        request: HttpRequest,
     ) -> Result<HttpResponse> {
+        let request = self.authenticate(auth_session, request).await?;
+        HttpResponse::read(self.client.execute(request).await?).await
+    }
+
+    /// Like [`Self::query_catalog`], but fails with [`CommitErrorKind::StateUnknown`] if the
+    /// server may have applied the commit in `request`.
+    pub(crate) async fn send_commit(
+        &self,
+        auth_session: &dyn AuthSession,
+        request: HttpRequest,
+    ) -> Result<HttpResponse> {
+        let request = self.authenticate(auth_session, request).await?;
+        let response = match self.client.execute(request).await {
+            Ok(response) => HttpResponse::read(response).await,
+            Err(error) if error.is_connect() => return Err(error.into()),
+            Err(error) => Err(error.into()),
+        };
+        response.map_err(|error| {
+            commit_state_unknown("The response to the commit was lost").with_source(error)
+        })
+    }
+
+    async fn authenticate(
+        &self,
+        auth_session: &dyn AuthSession,
+        mut request: HttpRequest,
+    ) -> Result<Request> {
         // Configured headers are set in `request()`, before authentication.
         auth_session.authenticate(&mut request).await?;
         let mut request = request.into_inner();
@@ -161,13 +188,20 @@ impl HttpClient {
             request.headers_mut().extend(self.extra_headers.clone());
         }
         accept_gzip(request.headers_mut());
-        HttpResponse::read(self.client.execute(request).await?).await
+        Ok(request)
     }
 
     /// Returns whether header redaction is disabled for this client.
     pub(crate) fn disable_header_redaction(&self) -> bool {
         self.disable_header_redaction
     }
+}
+
+pub(crate) fn commit_state_unknown(message: &str) -> Error {
+    Error::new(
+        ErrorKind::Commit(CommitErrorKind::StateUnknown),
+        format!("{message}; the commit state is unknown."),
+    )
 }
 
 /// Asks for a gzip-compressed response unless the caller already chose an encoding.

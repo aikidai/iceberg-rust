@@ -28,7 +28,9 @@ pub struct CowBatchRewrite {
     /// planned snapshot's schema, which may be older than the table's current
     /// schema. Rewriters must also preserve each source file's partition
     /// values: this primitive writes replacements into the source file's
-    /// partition and does not repartition rows.
+    /// partition and does not repartition rows. On a format version 3 table,
+    /// keep `_row_id` and set `_last_updated_sequence_number` to null for
+    /// modified rows.
     pub output: Option<RecordBatch>,
     /// Whether the rewrite changed the input batch contents.
     ///

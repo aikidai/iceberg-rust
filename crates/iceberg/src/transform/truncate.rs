@@ -349,21 +349,18 @@ mod test {
             ),
         );
 
-        for (value, inclusive_op, inclusive_expected, strict_op, strict_expected) in [
+        for (value, inclusive_op, strict_op) in [
             (
                 99,
                 PredicateOperator::GreaterThan,
-                "name >= 10.0",
                 PredicateOperator::LessThanOrEq,
-                "name < 10.0",
             ),
             (
                 -99,
                 PredicateOperator::LessThan,
-                "name <= -10.0",
                 PredicateOperator::GreaterThanOrEq,
-                "name > -10.0",
             ),
+            (-99, PredicateOperator::Eq, PredicateOperator::NotEq),
         ] {
             let datum = Datum::new(
                 Decimal {
@@ -372,14 +369,27 @@ mod test {
                 },
                 PrimitiveLiteral::Int128(value),
             );
-            fixture.assert_projection(
-                &fixture.binary_predicate(inclusive_op, datum.clone()),
-                Some(inclusive_expected),
-            )?;
-            let result = transform
-                .strict_project("name", &fixture.binary_predicate(strict_op, datum))?
-                .unwrap();
-            assert_eq!(result.to_string(), strict_expected);
+            fixture
+                .assert_projection(&fixture.binary_predicate(inclusive_op, datum.clone()), None)?;
+            let result =
+                transform.strict_project("name", &fixture.binary_predicate(strict_op, datum))?;
+            assert_eq!(result, None);
+        }
+
+        let datum = |value| Datum::decimal_from_mantissa(value, 2, 1).unwrap();
+        for (op, is_strict) in [
+            (PredicateOperator::In, false),
+            (PredicateOperator::NotIn, true),
+        ] {
+            for (values, expected) in [([-99, 5], false), ([-90, 5], true)] {
+                let predicate = fixture.set_predicate(op, values.map(datum).to_vec());
+                let result = if is_strict {
+                    transform.strict_project("name", &predicate)?
+                } else {
+                    transform.project("name", &predicate)?
+                };
+                assert_eq!(result.is_some(), expected, "{op} {values:?}");
+            }
         }
 
         Ok(())

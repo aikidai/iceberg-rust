@@ -24,15 +24,20 @@ use crate::error::{Result, invalid_data};
 use crate::spec::{DataContentType, DataFile, Operation};
 use crate::table::Table;
 use crate::transaction::action::CommitStatus;
+use crate::transaction::snapshot::conflicts::PlannedSnapshot;
 use crate::transaction::snapshot::merging::{MergingIntent, MergingSnapshotProducer};
-use crate::transaction::snapshot::validate_files_not_live;
+use crate::transaction::snapshot::{validate_files_not_live, validate_required_snapshot};
 use crate::transaction::{ActionCommit, TransactionAction};
 use crate::{Error, ErrorKind};
 
 /// Adds data files and removes listed data files by path.
 ///
 /// The operation is `Overwrite` when files are both added and removed, otherwise `Delete` or
-/// `Append`. There is no row-filter mode, and files committed concurrently are not checked.
+/// `Append`. There is no row-filter mode, and data files committed concurrently are not checked.
+///
+/// The commit fails with [`crate::CommitErrorKind::Conflict`], without retrying, if rows of a
+/// removed file were deleted, or the file itself was removed, after the snapshot that the
+/// transaction was created from.
 #[derive(Clone)]
 pub struct OverwriteAction {
     check_duplicate: bool,
@@ -41,10 +46,12 @@ pub struct OverwriteAction {
     added_data_files: Vec<DataFile>,
     added_paths: HashSet<String>,
     deleted_data_files: Vec<DataFile>,
+    planned: PlannedSnapshot,
+    required_snapshot: Option<Option<i64>>,
 }
 
 impl OverwriteAction {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(planned: PlannedSnapshot) -> Self {
         Self {
             check_duplicate: true,
             commit_uuid: None,
@@ -52,6 +59,8 @@ impl OverwriteAction {
             added_data_files: vec![],
             added_paths: HashSet::new(),
             deleted_data_files: vec![],
+            planned,
+            required_snapshot: None,
         }
     }
 
@@ -78,10 +87,25 @@ impl OverwriteAction {
     ///
     /// # Errors
     ///
-    /// The commit fails with [`crate::ErrorKind::DataInvalid`] for non-data files and for
-    /// paths that are not live in the current snapshot.
+    /// The commit fails with [`crate::ErrorKind::DataInvalid`] for non-data files and unknown
+    /// paths, and with [`crate::CommitErrorKind::Conflict`] for files that were added or removed
+    /// after the snapshot that the transaction was created from.
     pub fn delete_data_files(mut self, data_files: impl IntoIterator<Item = DataFile>) -> Self {
         self.deleted_data_files.extend(data_files);
+        self
+    }
+
+    /// Require `snapshot_id` to still be the table's current snapshot, `None` for no snapshot.
+    ///
+    /// Use it when the added files were computed from that snapshot, so that no concurrent
+    /// commit can invalidate them.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails with [`crate::CommitErrorKind::StaleSnapshot`], without retrying, if
+    /// another snapshot is current.
+    pub fn require_snapshot(mut self, snapshot_id: Option<i64>) -> Self {
+        self.required_snapshot = Some(snapshot_id);
         self
     }
 
@@ -147,6 +171,7 @@ impl TransactionAction for OverwriteAction {
                 .added_data_files(self.added_data_files.clone())
                 .removed_data_files(self.deleted_data_files.clone())
                 .fail_missing_delete_paths(true)
+                .planned_snapshot(self.planned)
                 .build(),
         )
     }
@@ -157,6 +182,7 @@ impl TransactionAction for OverwriteAction {
         table: &Table,
     ) -> Result<ActionCommit> {
         self.validate()?;
+        validate_required_snapshot(table, self.required_snapshot)?;
         if self.check_duplicate {
             validate_files_not_live(table, &self.added_data_files).await?;
         }
@@ -173,14 +199,15 @@ impl TransactionAction for OverwriteAction {
 mod tests {
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
-        DataContentType, DataFile, ManifestContentType, ManifestList, ManifestStatus, Operation,
+        DataContentType, DataFile, FormatVersion, ManifestContentType, ManifestList,
+        ManifestStatus, Operation,
     };
     use crate::table::Table;
     use crate::test_utils::{append_to, commit_with_fresh_state, data_file};
     use crate::transaction::snapshot::merging::{MergingIntent, MergingSnapshotProducer};
     use crate::transaction::tests::{make_v2_minimal_table, make_v3_minimal_table_in_catalog};
     use crate::transaction::{ApplyTransactionAction, Transaction};
-    use crate::{Catalog, ErrorKind};
+    use crate::{Catalog, CommitErrorKind, ErrorKind, TableCreation};
 
     async fn current_manifest_entries(table: &Table) -> Vec<(ManifestStatus, String)> {
         let snapshot = table.metadata().current_snapshot().unwrap();
@@ -373,5 +400,84 @@ mod tests {
         let preserved =
             delete_manifest(&table.manifest_list_reader(snapshot).load().await.unwrap());
         assert_eq!(preserved, original);
+    }
+
+    #[tokio::test]
+    async fn test_overwrite_requires_the_given_snapshot() {
+        let catalog = new_memory_catalog().await;
+        let empty = make_v3_minimal_table_in_catalog(&catalog).await;
+        let overwrite = |base: &Table, path: &str| {
+            let tx = Transaction::new(base);
+            tx.overwrite()
+                .add_data_files([data_file(base, path, 1)])
+                .require_snapshot(base.metadata().current_snapshot_id())
+                .apply(tx)
+                .unwrap()
+        };
+
+        let table = overwrite(&empty, "test/a.parquet")
+            .commit(&catalog)
+            .await
+            .unwrap();
+        // The transactions below start from outdated tables, so each commit reloads first.
+        let stale = [
+            overwrite(&empty, "test/b.parquet"),
+            overwrite(&table, "test/c.parquet"),
+        ];
+        let table = append(&catalog, &table, vec![data_file(
+            &table,
+            "test/concurrent.parquet",
+            1,
+        )])
+        .await;
+        for tx in stale {
+            let err = tx.commit(&catalog).await.err().unwrap();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::Commit(CommitErrorKind::StaleSnapshot)
+            );
+            assert!(!err.retryable());
+        }
+        let current = catalog.load_table(table.identifier()).await.unwrap();
+        assert_eq!(
+            current.metadata().current_snapshot_id(),
+            table.metadata().current_snapshot_id()
+        );
+        overwrite(&table, "test/d.parquet")
+            .commit(&catalog)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_commit_rejects_a_recreated_table() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let metadata = table.metadata();
+        let creation = TableCreation::builder()
+            .name(table.identifier().name().to_string())
+            .schema((**metadata.current_schema()).clone())
+            .partition_spec((**metadata.default_partition_spec()).clone())
+            .format_version(FormatVersion::V3)
+            .build();
+        let tx = Transaction::new(&table);
+        let tx = tx
+            .overwrite()
+            .add_data_files([data_file(&table, "test/a.parquet", 1)])
+            .require_snapshot(None)
+            .apply(tx)
+            .unwrap();
+
+        catalog.drop_table(table.identifier()).await.unwrap();
+        catalog
+            .create_table(table.identifier().namespace(), creation)
+            .await
+            .unwrap();
+
+        let err = tx.commit(&catalog).await.err().unwrap();
+        let replaced = ErrorKind::Commit(CommitErrorKind::TableReplaced);
+        assert_eq!(err.kind(), replaced);
+        let current = catalog.load_table(table.identifier()).await.unwrap();
+        assert!(current.metadata().current_snapshot().is_none());
     }
 }

@@ -25,6 +25,7 @@ use aws_sdk_s3tables::config::interceptors::{
 };
 use aws_sdk_s3tables::config::{ConfigBag, Credentials, Intercept, RuntimeComponents};
 use aws_sdk_s3tables::error::BoxError;
+use aws_sdk_s3tables::operation::update_table_metadata_location::UpdateTableMetadataLocationError;
 use iceberg::table::Table;
 
 /// Property aws profile name
@@ -73,20 +74,55 @@ pub(crate) async fn create_sdk_config(
     config.load().await
 }
 
+/// Error codes that prove that S3 Tables did not apply an update. A 4xx status
+/// does not: 408 is a timeout.
+const REJECTIONS: &[&str] = &[
+    "AccessDenied",
+    "AccessDeniedException",
+    "BadRequestException",
+    "ConflictException",
+    "ExpiredToken",
+    "ExpiredTokenException",
+    "ForbiddenException",
+    "IncompleteSignature",
+    "InvalidClientTokenId",
+    "InvalidSignatureException",
+    "MethodNotAllowedException",
+    "MissingAuthenticationToken",
+    "MissingAuthenticationTokenException",
+    "NotAuthorized",
+    "NotFoundException",
+    "OptInRequired",
+    "RequestExpired",
+    "RequestLimitExceeded",
+    "SignatureDoesNotMatch",
+    "Throttling",
+    "ThrottlingException",
+    "TooManyRequestsException",
+    "UnrecognizedClientException",
+    "ValidationError",
+    "ValidationException",
+];
+
 /// Tracks whether the service rejected every attempt the SDK made for one
 /// request.
 ///
-/// A client error (4xx) proves an attempt was not applied. An attempt that
-/// ended any other way, such as a timeout, a lost connection or a server
-/// error, may have been applied.
+/// An attempt that ended without one of the [`REJECTIONS`], such as with a
+/// timeout, a lost connection or a server error, may have been applied.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AttemptTracker {
+    attempts: Arc<AtomicUsize>,
     unrejected: Arc<AtomicUsize>,
 }
 
 impl AttemptTracker {
     pub(crate) fn all_rejected(&self) -> bool {
         self.unrejected.load(Ordering::SeqCst) == 0
+    }
+
+    /// Whether the request was sent once and rejected, so that no conflict can be with itself.
+    pub(crate) fn is_single_rejection(&self) -> bool {
+        self.all_rejected() && self.attempts.load(Ordering::SeqCst) == 1
     }
 }
 
@@ -101,6 +137,7 @@ impl Intercept for AttemptTracker {
         _runtime_components: &RuntimeComponents,
         _cfg: &mut ConfigBag,
     ) -> Result<(), BoxError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
         self.unrejected.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -112,10 +149,16 @@ impl Intercept for AttemptTracker {
         _runtime_components: &RuntimeComponents,
         _cfg: &mut ConfigBag,
     ) -> Result<(), BoxError> {
-        if context
-            .response()
-            .is_some_and(|response| response.status().is_client_error())
-        {
+        let code = context
+            .output_or_error()
+            .and_then(|result| result.err()?.as_operation_error())
+            .and_then(|error| {
+                error
+                    .downcast_ref::<UpdateTableMetadataLocationError>()?
+                    .meta()
+                    .code()
+            });
+        if code.is_some_and(|code| REJECTIONS.contains(&code)) {
             self.unrejected.fetch_sub(1, Ordering::SeqCst);
         }
         Ok(())

@@ -18,6 +18,7 @@
 //! Term definition.
 
 use std::fmt::{Display, Formatter};
+use std::sync::Arc;
 
 use fnv::FnvHashSet;
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,7 @@ use crate::expr::accessor::{StructAccessor, StructAccessorRef};
 use crate::expr::{
     BinaryExpression, Bind, Predicate, PredicateOperator, SetExpression, UnaryExpression,
 };
-use crate::spec::{Datum, NestedField, NestedFieldRef, SchemaRef};
+use crate::spec::{Datum, NestedField, NestedFieldRef, PrimitiveType, SchemaRef};
 
 /// Unbound term before binding to a schema.
 pub type Term = Reference;
@@ -319,9 +320,17 @@ impl Bind for Reference {
         let field =
             field.ok_or_else(|| invalid_data!("Field {} not found in schema", self.name))?;
 
-        let accessor = schema
-            .accessor_by_field_id(field.id)
-            .ok_or_else(|| invalid_data!("Accessor for Field {} not found", self.name))?;
+        let accessor = schema.accessor_by_field_id(field.id).or_else(|| {
+            // Only null checks can be bound to a nested column, and they do not use the accessor.
+            let mut columns = schema.as_struct().fields().iter();
+            let position = columns.position(|column| column.id == field.id)?;
+            Some(Arc::new(StructAccessor::new(
+                position,
+                PrimitiveType::Unknown,
+            )))
+        });
+        let accessor =
+            accessor.ok_or_else(|| invalid_data!("Accessor for Field {} not found", self.name))?;
 
         Ok(BoundReference::new(
             self.name.clone(),

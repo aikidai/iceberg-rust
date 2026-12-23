@@ -19,15 +19,17 @@ use std::sync::Arc;
 
 use arrow_arith::arity::binary;
 use arrow_arith::temporal::{DatePart, date_part};
-use arrow_array::types::Date32Type;
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int32Type;
 use arrow_array::{
     Array, ArrayRef, Date32Array, Int32Array, TimestampMicrosecondArray, TimestampNanosecondArray,
 };
 use arrow_schema::{DataType, TimeUnit};
-use chrono::{DateTime, Datelike};
+use chrono::{DateTime, Datelike, NaiveDate};
 
 use super::TransformFunction;
 use crate::error::invalid_data;
+use crate::spec::temporal::date::days_to_date;
 use crate::spec::{Datum, PrimitiveLiteral, PrimitiveType};
 use crate::{Error, ErrorKind, Result};
 
@@ -56,6 +58,20 @@ fn timestamp_array_in_utc(input: ArrayRef) -> Result<ArrayRef> {
     }
 }
 
+/// `date_part`, but fails where Arrow returns null for a value that it cannot represent.
+fn checked_date_part(input: &ArrayRef, part: DatePart) -> Result<Int32Array> {
+    let array = date_part(input, part)
+        .map_err(|err| Error::new(ErrorKind::Unexpected, format!("{err}")))?;
+    if array.null_count() != input.null_count() {
+        return Err(invalid_data!("Date or timestamp out of range for {part}"));
+    }
+    Ok(array.as_primitive::<Int32Type>().clone())
+}
+
+fn to_naive_date(days: i32) -> Result<NaiveDate> {
+    days_to_date(days).ok_or_else(|| invalid_data!("Date {days} (days from epoch) is out of range"))
+}
+
 /// Extract a date or timestamp year, as years from 1970
 #[derive(Debug)]
 pub struct Year;
@@ -78,21 +94,14 @@ impl Year {
 impl TransformFunction for Year {
     fn transform(&self, input: ArrayRef) -> Result<ArrayRef> {
         let utc_input = timestamp_array_in_utc(input)?;
-        let array = date_part(&utc_input, DatePart::Year)
-            .map_err(|err| Error::new(ErrorKind::Unexpected, format!("{err}")))?;
-        Ok(Arc::<Int32Array>::new(
-            array
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap()
-                .unary(|v| v - UNIX_EPOCH_YEAR),
-        ))
+        let years = checked_date_part(&utc_input, DatePart::Year)?;
+        Ok(Arc::<Int32Array>::new(years.unary(|v| v - UNIX_EPOCH_YEAR)))
     }
 
     fn transform_literal(&self, input: &Datum) -> Result<Option<Datum>> {
         let val = match (input.data_type(), input.literal()) {
             (PrimitiveType::Date, PrimitiveLiteral::Int(v)) => {
-                Date32Type::to_naive_date_opt(*v).unwrap().year() - UNIX_EPOCH_YEAR
+                to_naive_date(*v)?.year() - UNIX_EPOCH_YEAR
             }
             (PrimitiveType::Timestamp, PrimitiveLiteral::Long(v)) => {
                 Self::timestamp_to_year_micros(*v)?
@@ -163,19 +172,13 @@ impl Month {
 impl TransformFunction for Month {
     fn transform(&self, input: ArrayRef) -> Result<ArrayRef> {
         let utc_input = timestamp_array_in_utc(input)?;
-        let year_array = date_part(&utc_input, DatePart::Year)
-            .map_err(|err| Error::new(ErrorKind::Unexpected, format!("{err}")))?;
-        let year_array: Int32Array = year_array
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap()
-            .unary(|v| 12 * (v - UNIX_EPOCH_YEAR));
-        let month_array = date_part(&utc_input, DatePart::Month)
-            .map_err(|err| Error::new(ErrorKind::Unexpected, format!("{err}")))?;
+        let year_array: Int32Array =
+            checked_date_part(&utc_input, DatePart::Year)?.unary(|v| 12 * (v - UNIX_EPOCH_YEAR));
+        let month_array = checked_date_part(&utc_input, DatePart::Month)?;
         Ok(Arc::<Int32Array>::new(
             binary(
-                month_array.as_any().downcast_ref::<Int32Array>().unwrap(),
-                year_array.as_any().downcast_ref::<Int32Array>().unwrap(),
+                &month_array,
+                &year_array,
                 // Compute month from 1970-01-01, so minus 1 here.
                 |a, b| a + b - 1,
             )
@@ -186,8 +189,8 @@ impl TransformFunction for Month {
     fn transform_literal(&self, input: &Datum) -> Result<Option<Datum>> {
         let val = match (input.data_type(), input.literal()) {
             (PrimitiveType::Date, PrimitiveLiteral::Int(v)) => {
-                (Date32Type::to_naive_date_opt(*v).unwrap().year() - UNIX_EPOCH_YEAR) * 12
-                    + Date32Type::to_naive_date_opt(*v).unwrap().month0() as i32
+                let date = to_naive_date(*v)?;
+                (date.year() - UNIX_EPOCH_YEAR) * 12 + date.month0() as i32
             }
             (PrimitiveType::Timestamp, PrimitiveLiteral::Long(v)) => {
                 Self::timestamp_to_month_micros(*v)?
@@ -293,8 +296,9 @@ pub struct Hour;
 
 impl Hour {
     #[inline]
-    fn hour_timestamp_micro(v: i64) -> i32 {
-        v.div_euclid(MICROSECONDS_PER_HOUR) as i32
+    fn hour_timestamp_micro(v: i64) -> Result<i32> {
+        i32::try_from(v.div_euclid(MICROSECONDS_PER_HOUR))
+            .map_err(|_| invalid_data!("Timestamp {v} is out of range for the hour transform"))
     }
 
     #[inline]
@@ -310,7 +314,7 @@ impl TransformFunction for Hour {
                 .as_any()
                 .downcast_ref::<TimestampMicrosecondArray>()
                 .unwrap()
-                .unary(|v| -> i32 { Self::hour_timestamp_micro(v) }),
+                .try_unary(Self::hour_timestamp_micro)?,
             DataType::Timestamp(TimeUnit::Nanosecond, _) => input
                 .as_any()
                 .downcast_ref::<TimestampNanosecondArray>()
@@ -331,9 +335,11 @@ impl TransformFunction for Hour {
 
     fn transform_literal(&self, input: &Datum) -> Result<Option<Datum>> {
         let val = match (input.data_type(), input.literal()) {
-            (PrimitiveType::Timestamp, PrimitiveLiteral::Long(v)) => Self::hour_timestamp_micro(*v),
+            (PrimitiveType::Timestamp, PrimitiveLiteral::Long(v)) => {
+                Self::hour_timestamp_micro(*v)?
+            }
             (PrimitiveType::Timestamptz, PrimitiveLiteral::Long(v)) => {
-                Self::hour_timestamp_micro(*v)
+                Self::hour_timestamp_micro(*v)?
             }
             (PrimitiveType::TimestampNs, PrimitiveLiteral::Long(v)) => {
                 Self::hour_timestamp_nano(*v)
@@ -364,7 +370,6 @@ mod test {
     };
     use chrono::{NaiveDate, NaiveDateTime};
 
-    use crate::Result;
     use crate::expr::PredicateOperator;
     use crate::spec::PrimitiveType::{
         Binary, Date, Decimal, Fixed, Int, Long, String as StringType, Time, Timestamp,
@@ -374,6 +379,7 @@ mod test {
     use crate::spec::{Datum, NestedField, StructType, Transform};
     use crate::transform::test::{TestProjectionFixture, TestTransformFixture};
     use crate::transform::{BoxedTransformFunction, TransformFunction};
+    use crate::{ErrorKind, Result};
 
     #[test]
     fn test_year_transform() {
@@ -2840,5 +2846,35 @@ mod test {
             &hour,
             Datum::int(-610706),
         );
+    }
+
+    #[test]
+    fn test_values_out_of_range_are_not_transformed_to_null() {
+        let date: ArrayRef = Arc::new(Date32Array::from(vec![Some(0), None, Some(i32::MAX)]));
+        let micros = vec![Some(0), None, Some(i64::MAX)];
+        let timestamp: ArrayRef = Arc::new(TimestampMicrosecondArray::from(micros.clone()));
+        let timestamptz: ArrayRef =
+            Arc::new(TimestampMicrosecondArray::from(micros).with_timezone("+00:00"));
+        for input in [date, timestamp.clone(), timestamptz.clone()] {
+            for transform in [&super::Year as &dyn TransformFunction, &super::Month] {
+                let error = transform.transform(input.clone()).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::DataInvalid);
+                let valid = transform.transform(input.slice(0, 2)).unwrap();
+                assert_eq!((valid.len(), valid.null_count()), (2, 1));
+            }
+        }
+        for input in [timestamp, timestamptz] {
+            let error = super::Hour.transform(input.clone()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::DataInvalid);
+            assert_eq!(
+                super::Hour
+                    .transform(input.slice(0, 2))
+                    .unwrap()
+                    .null_count(),
+                1
+            );
+        }
+        let error = super::Hour.transform_literal(&Datum::timestamp_micros(i64::MAX));
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::DataInvalid);
     }
 }

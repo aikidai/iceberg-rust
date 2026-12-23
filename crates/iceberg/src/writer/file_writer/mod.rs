@@ -26,6 +26,7 @@ use crate::spec::DataFileBuilder;
 
 mod parquet_writer;
 pub use parquet_writer::{ParquetWriter, ParquetWriterBuilder};
+mod stored_columns;
 
 use crate::io::OutputFile;
 

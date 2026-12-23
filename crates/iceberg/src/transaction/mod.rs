@@ -54,11 +54,31 @@ mod action;
 
 pub use action::*;
 mod append;
+mod commit_outcome;
 mod expire_snapshots;
+mod expired_files;
+#[cfg(test)]
+mod expired_files_tests;
+#[cfg(test)]
+mod history_tests;
+#[cfg(test)]
+mod lost_response_tests;
 mod overwrite;
+mod rewrite_files;
+#[cfg(test)]
+mod rewrite_files_tests;
+mod rollback;
+mod row_delta;
+#[cfg(test)]
+mod row_delta_tests;
+#[cfg(test)]
+mod row_lineage_tests;
 pub(crate) mod snapshot;
 mod sort_order;
 mod update_location;
+mod update_partition_spec;
+#[cfg(test)]
+mod update_partition_spec_tests;
 mod update_properties;
 mod update_schema;
 mod update_statistics;
@@ -70,24 +90,35 @@ use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWi
 pub use update_schema::AddColumn;
 
 use crate::error::Result;
-use crate::spec::TableProperties;
+use crate::spec::{PartitionSpecRef, TableMetadata, TableProperties};
 use crate::table::Table;
 use crate::transaction::action::TransactionActionEntry;
 pub use crate::transaction::append::FastAppendAction;
+use crate::transaction::commit_outcome::Attempt;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
+pub use crate::transaction::expired_files::ExpiredSnapshots;
 pub use crate::transaction::overwrite::OverwriteAction;
+pub use crate::transaction::rewrite_files::RewriteFilesAction;
+pub use crate::transaction::rollback::RollbackAction;
+pub use crate::transaction::row_delta::RowDeltaAction;
+use crate::transaction::snapshot::conflicts::PlannedSnapshot;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
+pub use crate::transaction::update_partition_spec::UpdatePartitionSpecAction;
 pub use crate::transaction::update_properties::UpdatePropertiesAction;
 pub use crate::transaction::update_schema::UpdateSchemaAction;
 pub use crate::transaction::update_statistics::UpdateStatisticsAction;
 pub use crate::transaction::upgrade_format_version::UpgradeFormatVersionAction;
-use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate};
+use crate::{
+    Catalog, CommitErrorKind, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate,
+};
 
 /// Table transaction.
 pub struct Transaction {
     table: Table,
     actions: Vec<TransactionActionEntry>,
+    required_default_spec: Option<PartitionSpecRef>,
+    pending_attempt: Option<Attempt>,
 }
 
 impl Transaction {
@@ -96,19 +127,37 @@ impl Transaction {
         Self {
             table: table.clone(),
             actions: vec![],
+            required_default_spec: None,
+            pending_attempt: None,
         }
     }
 
-    pub(crate) fn update_table_metadata(table: Table, updates: &[TableUpdate]) -> Result<Table> {
-        let mut metadata_builder = table.metadata().clone().into_builder(None);
-        for update in updates {
-            metadata_builder = update.clone().apply(metadata_builder)?;
-        }
+    /// Require the table's default partition spec to still be the one of the table this
+    /// transaction was created from, so that no concurrent commit can have removed it.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails with [`CommitErrorKind::PartitionSpecChanged`], without retrying, if
+    /// another spec is the default.
+    pub fn require_default_partition_spec(mut self) -> Self {
+        self.required_default_spec = Some(self.table.metadata().default_partition_spec().clone());
+        self
+    }
 
-        table
-            .into_builder()
-            .metadata(metadata_builder.build()?.metadata)
-            .build()
+    pub(crate) fn update_table_metadata(table: Table, updates: &[TableUpdate]) -> Result<Table> {
+        let metadata = Self::updated_metadata(table.metadata(), updates)?;
+        table.into_builder().metadata(metadata).build()
+    }
+
+    fn updated_metadata(
+        metadata: &TableMetadata,
+        updates: &[TableUpdate],
+    ) -> Result<TableMetadata> {
+        let mut builder = metadata.clone().into_builder(None);
+        for update in updates {
+            builder = update.clone().apply(builder)?;
+        }
+        Ok(builder.build()?.metadata)
     }
 
     /// Applies an [`ActionCommit`] to the given [`Table`], returning a new [`Table`] with updated metadata.
@@ -181,7 +230,22 @@ impl Transaction {
 
     /// Creates an overwrite action.
     pub fn overwrite(&self) -> OverwriteAction {
-        OverwriteAction::new()
+        OverwriteAction::new(PlannedSnapshot::current(&self.table))
+    }
+
+    /// Creates an action that adds data files and row-level deletes.
+    pub fn row_delta(&self) -> RowDeltaAction {
+        RowDeltaAction::new(PlannedSnapshot::current(&self.table))
+    }
+
+    /// Creates an action that replaces data files with others that hold the same rows.
+    pub fn rewrite_files(&self) -> RewriteFilesAction {
+        RewriteFilesAction::new(PlannedSnapshot::current(&self.table))
+    }
+
+    /// Creates an action that changes the default partition spec.
+    pub fn update_partition_spec(&self) -> UpdatePartitionSpecAction {
+        UpdatePartitionSpecAction::new()
     }
 
     /// Creates replace sort order action.
@@ -204,10 +268,38 @@ impl Transaction {
         ExpireSnapshotsAction::new()
     }
 
+    /// Creates an action that makes `snapshot_id`, an ancestor of the current snapshot, the
+    /// current one again.
+    ///
+    /// # Errors
+    ///
+    /// The commit fails without retrying, with
+    ///
+    /// - [`ErrorKind::DataInvalid`] if the snapshot is not an ancestor of the current one.
+    /// - [`CommitErrorKind::StaleSnapshot`] if the current snapshot changed since this transaction
+    ///   was created, also by an earlier action.
+    /// - [`CommitErrorKind::Conflict`] if another commit expired the snapshot, or if a later action
+    ///   of this transaction removes files or deletes rows. Actions that only add files can follow.
+    pub fn rollback_to_snapshot(&self, snapshot_id: i64) -> RollbackAction {
+        RollbackAction::new(&self.table, snapshot_id)
+    }
+
     /// Commit transaction.
     ///
     /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
     /// (`Table::readonly()`), even when the transaction has no actions.
+    ///
+    /// If the catalog reports a failure although it applied the commit, this still returns the
+    /// committed table. The current snapshot of the returned table is the last one that this
+    /// transaction added, if any, even if another writer has committed on top of it since.
+    ///
+    /// # Errors
+    ///
+    /// - [`CommitErrorKind::StateUnknown`] if it cannot be determined whether the commit was
+    ///   applied. The files written for it must not be deleted.
+    /// - [`CommitErrorKind::TableReplaced`] if the table is another one by now.
+    /// - [`ErrorKind::FeatureUnsupported`] if the catalog cannot make sure that the table did not
+    ///   change since the commit was planned, and the commit needs that. Expiring snapshots does.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
         if self.table.readonly() {
             return Err(Error::new(
@@ -253,7 +345,32 @@ impl Transaction {
     }
 
     async fn do_commit(&mut self, catalog: &dyn Catalog) -> Result<Table> {
-        let refreshed = catalog.load_table(self.table.identifier()).await?;
+        let refreshed = match (
+            catalog.load_table(self.table.identifier()).await,
+            &self.pending_attempt,
+        ) {
+            (Ok(refreshed), _) => refreshed,
+            (Err(error), None) => return Err(error),
+            (Err(error), Some(attempt)) => return Err(attempt.unknown_after_reload(error)),
+        };
+
+        if self.table.metadata().uuid() != refreshed.metadata().uuid() {
+            if let Some(attempt) = &self.pending_attempt {
+                return Err(attempt.unknown(commit_outcome::REPLACED));
+            }
+            return Err(Error::new(
+                ErrorKind::Commit(CommitErrorKind::TableReplaced),
+                "The table was replaced by another table with the same name",
+            )
+            .with_context("table", self.table.identifier().to_string()));
+        }
+
+        // The catalog can have applied the last attempt after its failure was looked into.
+        if let Some(attempt) = &self.pending_attempt
+            && let Some(committed) = attempt.find_in(&refreshed).await?
+        {
+            return Ok(committed);
+        }
 
         if self.table.metadata() != refreshed.metadata()
             || self.table.metadata_location() != refreshed.metadata_location()
@@ -264,26 +381,67 @@ impl Transaction {
 
         let mut current_table = self.table.clone();
         let mut existing_updates: Vec<TableUpdate> = vec![];
-        let mut existing_requirements: Vec<TableRequirement> = vec![];
+        let mut existing_requirements = vec![TableRequirement::UuidMatch {
+            uuid: self.table.metadata().uuid(),
+        }];
+        let mut requires_base_metadata = false;
+        if let Some(spec) = &self.required_default_spec {
+            // The id of a removed spec can be used again.
+            if refreshed.metadata().default_partition_spec() != spec {
+                return Err(Error::new(
+                    ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged),
+                    "The table's default partition spec changed after the transaction started",
+                )
+                .with_context("table", self.table.identifier().to_string()));
+            }
+            existing_requirements.push(TableRequirement::DefaultSpecIdMatch {
+                default_spec_id: spec.spec_id(),
+            });
+        }
 
         for entry in self.actions.iter_mut() {
             let action_commit = entry.commit(&current_table).await?;
+            requires_base_metadata |= action_commit.requires_base_metadata();
             // apply action commit to current_table
             current_table = Self::apply(
                 current_table,
                 action_commit,
                 &mut existing_updates,
                 &mut existing_requirements,
-            )?;
+            )?
+            .staged_on(self.table.metadata_ref());
         }
 
+        if requires_base_metadata {
+            self.table.metadata_location_result()?;
+        }
         let table_commit = TableCommit::builder()
             .ident(self.table.identifier().to_owned())
-            .updates(existing_updates)
+            .updates(existing_updates.clone())
             .requirements(existing_requirements)
+            .base_metadata_location(self.table.metadata_location().map(str::to_string))
+            .requires_base_metadata(requires_base_metadata)
             .build();
 
-        let result = catalog.update_table(table_commit).await?;
+        let result = match catalog.update_table(table_commit).await {
+            Ok(result) => result,
+            Err(error) => {
+                if !error.is_commit_rejected() {
+                    self.pending_attempt = Some(Attempt {
+                        base: self.table.clone(),
+                        updates: existing_updates,
+                    });
+                }
+                let Some(attempt) = self.pending_attempt.take() else {
+                    return Err(error);
+                };
+                // The rejection says nothing about an earlier attempt, which can still be applied.
+                let error = error.without_commit_rejected();
+                let (result, attempt) = attempt.resolve(catalog, error).await;
+                self.pending_attempt = attempt;
+                return result;
+            }
+        };
         Ok(self
             .table
             .clone()
@@ -311,7 +469,7 @@ mod tests {
         Type,
     };
     use crate::table::{StaticTable, Table};
-    use crate::test_utils::{make_encrypted_table, test_runtime};
+    use crate::test_utils::{data_file, make_encrypted_table, test_runtime};
     use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
     use crate::{
         Catalog, CommitErrorKind, Error, ErrorKind, Labels, TableCreation, TableIdent,
@@ -809,6 +967,104 @@ mod tests {
         ]);
     }
 
+    /// The spec changes before the first attempt, or between an attempt's load and its update.
+    #[tokio::test]
+    async fn test_require_default_partition_spec() {
+        for changed_before_load in [true, false] {
+            let table = make_v2_minimal_table();
+            let changed = with_bucket_partition_spec(table.clone());
+            let loads = AtomicU32::new(0);
+            let (first, later) = (table.clone(), changed.clone());
+            let mut catalog = MockCatalog::new();
+            catalog.expect_load_table().returning_st(move |_| {
+                let first_load = loads.fetch_add(1, Ordering::SeqCst) == 0;
+                let table = if first_load && !changed_before_load {
+                    first.clone()
+                } else {
+                    later.clone()
+                };
+                Box::pin(async move { Ok(table) })
+            });
+            catalog
+                .expect_update_table()
+                .times(usize::from(!changed_before_load))
+                .returning_st(move |commit| {
+                    let changed = changed.clone();
+                    Box::pin(async move {
+                        commit.apply(changed)?;
+                        unreachable!("the spec changed")
+                    })
+                });
+
+            let tx = Transaction::new(&table).require_default_partition_spec();
+            let action = tx
+                .fast_append()
+                .add_data_files([data_file(&table, "test/a.parquet", 1)]);
+            let error = action
+                .apply(tx)
+                .unwrap()
+                .commit(&catalog)
+                .await
+                .unwrap_err();
+            let changed = ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged);
+            assert_eq!(error.kind(), changed, "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_require_default_partition_spec_with_reused_id() {
+        let table = with_bucket_partition_spec(make_v2_minimal_table());
+        let spec_id = table.metadata().default_partition_spec_id();
+        let other = PartitionSpec::builder(table.metadata().current_schema().clone())
+            .add_partition_field("y", "y", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_unbound();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .set_default_partition_spec(0)
+            .unwrap()
+            .remove_partition_specs(&[spec_id])
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata
+            .into_builder(None)
+            .add_default_partition_spec(other)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        assert_eq!(metadata.default_partition_spec_id(), spec_id);
+        let changed = table
+            .clone()
+            .into_builder()
+            .metadata(metadata)
+            .build()
+            .unwrap();
+        let mut catalog = MockCatalog::new();
+        catalog.expect_load_table().returning_st(move |_| {
+            let changed = changed.clone();
+            Box::pin(async move { Ok(changed) })
+        });
+
+        let tx = Transaction::new(&table).require_default_partition_spec();
+        let action = tx
+            .fast_append()
+            .add_data_files([data_file(&table, "test/a.parquet", 1)]);
+        let error = action
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap_err();
+        let changed = ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged);
+        assert_eq!(error.kind(), changed, "{error}");
+    }
+
     #[tokio::test]
     async fn test_commit_to_encrypted_table() {
         let table = make_encrypted_table()
@@ -1011,7 +1267,7 @@ mod test_row_lineage {
         // Check written manifest for first_row_id
         let manifest_list = table.manifest_list_reader(snapshot).load().await.unwrap();
         assert_eq!(manifest_list.entries().len(), 2);
-        let manifest_file = &manifest_list.entries()[1];
+        let manifest_file = &manifest_list.entries()[0];
         assert_eq!(manifest_file.first_row_id, Some(30));
     }
 
