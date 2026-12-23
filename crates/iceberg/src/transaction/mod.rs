@@ -273,8 +273,13 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// The commit fails with [`CommitErrorKind::StaleSnapshot`], without retrying, if the current
-    /// snapshot changed since this transaction was created, also by an earlier action.
+    /// The commit fails without retrying, with
+    ///
+    /// - [`ErrorKind::DataInvalid`] if the snapshot is not an ancestor of the current one.
+    /// - [`CommitErrorKind::StaleSnapshot`] if the current snapshot changed since this transaction
+    ///   was created, also by an earlier action.
+    /// - [`CommitErrorKind::Conflict`] if another commit expired the snapshot, or if a later action
+    ///   of this transaction removes files or deletes rows. Actions that only add files can follow.
     pub fn rollback_to_snapshot(&self, snapshot_id: i64) -> RollbackAction {
         RollbackAction::new(&self.table, snapshot_id)
     }

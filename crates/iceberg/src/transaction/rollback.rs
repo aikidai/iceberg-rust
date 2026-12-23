@@ -96,6 +96,7 @@ mod tests {
     use crate::spec::{FormatVersion, PrimitiveType, Type};
     use crate::test_utils::lakehouse::{LineageRow, LocalTable};
     use crate::transaction::{AddColumn, ApplyTransactionAction, Transaction};
+    use crate::writer::base_writer::deletion_vector_writer::DeletionVectorWriter;
     use crate::{CommitErrorKind, ErrorKind};
 
     const VERSIONS: [FormatVersion; 3] = [FormatVersion::V1, FormatVersion::V2, FormatVersion::V3];
@@ -302,6 +303,35 @@ mod tests {
             let snapshot = t.table.metadata().current_snapshot().unwrap();
             assert_eq!(snapshot.parent_snapshot_id(), Some(first));
         }
+    }
+
+    #[tokio::test]
+    async fn test_actions_that_remove_rows_cannot_follow_a_rollback() {
+        let mut t = LocalTable::new(FormatVersion::V3).await;
+        let old = t.append(&[(1, "v")]).await;
+        let first = current(&t);
+        t.append(&[(2, "v")]).await;
+        let schema = t.table.metadata().current_schema().clone();
+        let new = t.write(schema, None, vec![t.batch(&[(1, "v")])]).await;
+        let mut vectors = DeletionVectorWriter::new(&t.table);
+        vectors.delete(old.file_path(), [0]);
+        let vectors = vectors.close().await.unwrap();
+
+        let start = || plan(&t.table, first);
+        let (overwrite, rewrite, delta) = (start(), start(), start());
+        let overwritten = overwrite.overwrite().delete_data_files([old.clone()]);
+        let rewritten = rewrite.rewrite_files().delete_data_files([old]);
+        let deleted = delta.row_delta().add_deletion_vectors(vectors);
+        for tx in [
+            overwritten.apply(overwrite).unwrap(),
+            rewritten.add_data_files(new).apply(rewrite).unwrap(),
+            deleted.apply(delta).unwrap(),
+        ] {
+            let result = commit(&mut t, tx).await;
+            assert_kind(result, ErrorKind::Commit(CommitErrorKind::Conflict));
+        }
+        t.reload().await;
+        assert_eq!(t.ids().await, vec![1, 2]);
     }
 
     #[tokio::test]
